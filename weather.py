@@ -6,16 +6,270 @@ import os
 import utm
 import argparse
 import pandas as pd
+import re
 import sys
+import threading
+import time
 import urllib.request
+from diagno_input import read_diagno_input, write_diagno_input, FIXED_PARAMETERS
+
+# ERA5 downloads from the Copernicus Climate Data Store (CDS). The CDS runs at most 10 requests of each user at the
+# same time (web interface, API and Toolbox together; the value can change, see
+# https://cds.climate.copernicus.eu/live/limits) and queues the others. At most ERA5_MAX_SIMULTANEOUS_REQUESTS
+# requests are sent at the same time, whatever the number of processes (-N), to leave room for other downloads with the
+# same account. Long queues make network errors and timeouts more likely, hence each failed download is attempted
+# again up to ERA5_DOWNLOAD_ATTEMPTS times, waiting ERA5_RETRY_WAIT_SECONDS * attempt seconds in between
+ERA5_MAX_SIMULTANEOUS_REQUESTS = 4
+ERA5_DOWNLOAD_ATTEMPTS = 5
+ERA5_RETRY_WAIT_SECONDS = 60
+era5_semaphore = threading.Semaphore(ERA5_MAX_SIMULTANEOUS_REQUESTS)
+# Seconds to wait between two attempts of re-elaborating the days whose weather data processing failed
+REELABORATION_WAIT_SECONDS = 120
+
+
+def write_weather_log(message):
+    with open('log_weather.txt', 'a+', encoding='utf-8', errors='surrogateescape') as log_file:
+        log_file.write(datetime.datetime.strftime(datetime.datetime.utcnow(), '%Y-%m-%d-%H:%M:%S') + ' ' + message +
+                       '\n')
+
+
+def is_valid_grib(grib_file):
+    try:
+        with open(grib_file, 'rb') as grib:
+            return grib.read(4) == b'GRIB'
+    except OSError:
+        return False
+
+
+def era5_download(dataset, request, grib_file):
+    """Download the ERA5 data of request into grib_file. Returns True if the file has been downloaded"""
+    import cdsapi
+
+    if is_valid_grib(grib_file):
+        print('File ' + grib_file + ' already downloaded')
+        return True
+    part_file = grib_file + '.part'  # Not to leave an incomplete grib_file if the download is interrupted
+    for attempt in range(1, ERA5_DOWNLOAD_ATTEMPTS + 1):
+        try:
+            with era5_semaphore:
+                c = cdsapi.Client(verify=False)
+                c.retrieve(dataset, request, part_file)
+            if not is_valid_grib(part_file):
+                raise ValueError('the downloaded file is not a GRIB file')
+            os.replace(part_file, grib_file)
+            return True
+        except Exception as error:
+            message = 'Attempt ' + str(attempt) + ' of ' + str(ERA5_DOWNLOAD_ATTEMPTS) + ' to download ' + \
+                      grib_file + ' from ' + dataset + ' failed: ' + repr(error)
+            print(message)
+            write_weather_log(message)
+            try:
+                os.remove(part_file)
+            except OSError:
+                pass
+            if attempt < ERA5_DOWNLOAD_ATTEMPTS:
+                time.sleep(ERA5_RETRY_WAIT_SECONDS * attempt)
+    return False
+
+
+# Limits for GAMMA, the vertical temperature gradient dT/dz passed to DIAGNO (K/km). As in the DWM manual, it is
+# negative when temperature decreases with height and positive in case of inversion. DIAGNO computes the potential
+# temperature gradient as GAMMA + 10 K/km, hence -10 K/km is a neutral atmosphere (no Froude number blocking)
+GAMMA_MIN = -10.0  # Dry adiabatic
+GAMMA_MAX = 10.0  # Strong inversion
+
+# Boundaries of the vertical cells of DIAGNO (CELLZB, m above the ground), written in diagno.inp and preupr.dat
+DIAGNO_CELLZB = [0., 1., 2., 5., 10., 20., 50., 100., 250., 500.]
+# GAMMA from NWP data (ERA5, GFS) is the temperature gradient between 2 m (T2m) and this height above the ground,
+# i.e. the top of the DIAGNO grid, so that it is representative of the layer where DIAGNO calculates the wind
+GAMMA_LAYER_TOP = DIAGNO_CELLZB[-1]
+# GAMMA from weather stations is the temperature gradient along the elevation of the stations (linear regression of
+# the air temperature against the elevation) when at least two stations with valid data are available and their
+# elevations differ by at least this value (m). Otherwise it is calculated from the air and soil temperatures
+MIN_STATION_ELEVATION_RANGE = 100.0
+# Exponent of the power law used below 10 m above the ground (the same used by DIAGNO over land)
+WIND_PROFILE_EXPONENT = 0.143
+# Height (m above the ground) of the surface wind of ERA5 and GFS
+NWP_SURFACE_WIND_HEIGHT = 10.0
+# Levels (m above the ground) added below NWP_SURFACE_WIND_HEIGHT to the NWP vertical profiles in preupr.dat, with the
+# wind of NWP_SURFACE_WIND_HEIGHT and the power law, so that all the DIAGNO cells above the first one have upper-air
+# data. NWP_SURFACE_WIND_HEIGHT is added to the profile as well
+NWP_LOW_LEVELS = [1, 2, 5]
+# Maximum number of pressure levels of the NWP vertical profiles written in preupr.dat
+N_PRESSURE_LEVELS = 15
+# Maximum wind speed (m/s) accepted by preupr
+MAX_PREUPR_WIND_SPEED = 50.0
+# If True, the surface winds (NWP 10 m wind or weather stations) and the domain-mean wind (UM, VM) are brought from
+# their measurement height to the centre of the first DIAGNO cell with the power law, and ZSWIND is set to that height.
+# DIAGNO assigns the surface winds to the first cell and uses ZSWIND only to extrapolate them aloft
+SCALE_SURFACE_WIND = True
+
+
+def diagno_surface_height():
+    """Height (m above the ground) of the centre of the first DIAGNO cell"""
+    return 0.5 * (DIAGNO_CELLZB[0] + DIAGNO_CELLZB[1])
+
+
+def power_law_factor(height_from, height_to):
+    """Factor to bring a wind speed from height_from to height_to (m above the ground) with the power law"""
+    if height_from <= 0 or height_to <= 0:
+        return 1.0
+    return (height_to / height_from) ** WIND_PROFILE_EXPONENT
+
+
+def surface_wind_factor(measurement_height):
+    """Factor applied to a surface wind measured at measurement_height (m) before passing it to DIAGNO"""
+    if SCALE_SURFACE_WIND:
+        return power_law_factor(measurement_height, diagno_surface_height())
+    return 1.0
+
+
+def diagno_zswind(measurement_height):
+    """ZSWIND of diagno.inp, i.e. the height of the surface winds passed to DIAGNO"""
+    if SCALE_SURFACE_WIND:
+        return diagno_surface_height()
+    return measurement_height
+
+
+def limit_gamma(gamma_value):
+    return min(max(gamma_value, GAMMA_MIN), GAMMA_MAX)
+
+
+def wind_components(speed, direction):
+    """Eastward and northward components of a wind blowing from direction (degrees clockwise from North)"""
+    from math import radians, sin, cos
+    return -speed * sin(radians(direction)), -speed * cos(radians(direction))
+
+
+def wind_speed_direction(u, v):
+    """Speed and direction the wind blows from (degrees clockwise from North, 0-360) of the components u, v"""
+    from math import atan2, degrees
+    return (u ** 2 + v ** 2) ** 0.5, (degrees(atan2(u, v)) + 180.0) % 360.0
+
+
+def read_topography(topography_file):
+    """Read a Golden Surfer ASCII grid (DSAA). Returns nx, ny, xmin, xmax, ymin, ymax and the rows of elevations, from
+    the southernmost one"""
+    with open(topography_file, 'r', encoding='utf-8', errors='surrogateescape') as grd:
+        tokens = grd.read().split()
+    if not tokens or tokens[0] != 'DSAA':
+        raise ValueError(topography_file + ' is not a Golden Surfer ASCII grid')
+    nx, ny = int(tokens[1]), int(tokens[2])
+    xmin, xmax, ymin, ymax = (float(token) for token in tokens[3:7])
+    values = [float(token) for token in tokens[9:9 + nx * ny]]
+    rows = [values[j * nx:(j + 1) * nx] for j in range(ny)]
+    return nx, ny, xmin, xmax, ymin, ymax, rows
+
+
+def topography_elevation(topography, x, y):
+    """Elevation (m) of the topography at the UTM coordinates x, y (m), bilinearly interpolated. None if outside"""
+    nx, ny, xmin, xmax, ymin, ymax, rows = topography
+    if not (xmin <= x <= xmax and ymin <= y <= ymax) or nx < 2 or ny < 2:
+        return None
+    fx = (x - xmin) / (xmax - xmin) * (nx - 1)
+    fy = (y - ymin) / (ymax - ymin) * (ny - 1)
+    i = min(int(fx), nx - 2)
+    j = min(int(fy), ny - 2)
+    wx = fx - i
+    wy = fy - j
+    return ((1 - wx) * (1 - wy) * rows[j][i] + wx * (1 - wy) * rows[j][i + 1] + (1 - wx) * wy * rows[j + 1][i] +
+            wx * wy * rows[j + 1][i + 1])
+
+
+def lapse_rate(elevations, temperatures):
+    """Slope (K/km) of the linear regression of temperatures against elevations (m)"""
+    n = len(elevations)
+    z_mean = sum(elevations) / n
+    t_mean = sum(temperatures) / n
+    sum_zz = sum((z - z_mean) ** 2 for z in elevations)
+    sum_zt = sum((z - z_mean) * (t - t_mean) for z, t in zip(elevations, temperatures))
+    return sum_zt / sum_zz * 1000.0
+
+
+def update_diagno_input(diagno_file, nwind, nupper, zswind, gamma_values, tinf_value, um_values, vm_values):
+    """Write diagno_file in full (see diagno_input.py) with the vertical cells, the number of surface and upper-air
+    stations, the height of the surface winds, the hourly GAMMA, UM and VM and TINF. diagno_file, if it exists, is
+    used as a template: only its title and barriers are kept, while the domain is written later by run_models.py and
+    the other entries have the values set by VIGIL"""
+    for label, values in (('GAMMA', gamma_values), ('UM', um_values), ('VM', vm_values)):
+        if len(values) != 24:
+            raise ValueError(str(len(values)) + ' hourly values of ' + label + ' instead of 24')
+    parameters = read_diagno_input(diagno_file)
+    parameters.update(FIXED_PARAMETERS)
+    parameters.update({'CELLZB': list(DIAGNO_CELLZB), 'NWIND': nwind, 'NUPPER': nupper, 'ZSWIND': zswind,
+                       'GAMMA': list(gamma_values), 'TINF': tinf_value, 'UM': list(um_values),
+                       'VM': list(vm_values)})
+    write_diagno_input(diagno_file, parameters)
+
+
+# Eruption Source Parameter (ESP) database of the British Geological Survey (https://webapps.bgs.ac.uk/esp/): the
+# file downloaded with the "All ESP data" button. Its name contains the version and date of the database, which are
+# read from the script of the web page so that the latest file is used; ESP_FILE_URL is used if that fails
+ESP_PAGE_SCRIPT_URL = 'https://webapps.bgs.ac.uk/esp/js/esp3.download.js'
+ESP_FILE_URL = 'https://webapps.bgs.ac.uk/esp/data/eruption-source-parameter-items.v1.2.2025-07-28.csv'
+SMITHSONIAN_URL = 'https://volcano.si.edu/database/list_volcano_holocene_excel.cfm'
+
+
+def esp_file_url():
+    """URL of the latest ESP file, as built by the "All ESP data" button of the web page"""
+    try:
+        with urllib.request.urlopen(ESP_PAGE_SCRIPT_URL, timeout=60) as response:
+            script = response.read().decode('utf-8', errors='replace')
+        version = re.search(r'downloadVersion\s*=\s*"([^"]+)"', script).group(1)
+        datestamp = re.search(r'downloadDatestamp\s*=\s*"([^"]+)"', script).group(1)
+        return 'https://webapps.bgs.ac.uk/esp/data/eruption-source-parameter-items.' + version + '.' + \
+            datestamp + '.csv'
+    except Exception:
+        return ESP_FILE_URL
+
+
+def get_volcano_info(volc_id):
+    """Latitude, longitude and elevation (m) of the volcano with Smithsonian ID volc_id, from the ESP database of the
+    British Geological Survey or, for the values not found there, from the Smithsonian Institution database.
+    Return a dictionary with keys 'latitude', 'longitude', 'elevation'; the values not found are None"""
+    info = {'latitude': None, 'longitude': None, 'elevation': None}
+    url = esp_file_url()
+    try:
+        database = pd.read_csv(url, encoding='utf-8-sig')
+        volcano = database[pd.to_numeric(database['SMITHSONIAN_ID'], errors='coerce') == volc_id]
+        if volcano.empty:
+            print('Volcano ID ' + str(volc_id) + ' not found in the ESP database')
+        else:
+            for key, column in (('latitude', 'LATITUDE'), ('longitude', 'LONGITUDE'), ('elevation', 'ELEVATION_M')):
+                value = volcano[column].iloc[0]
+                if pd.notna(value):
+                    info[key] = float(value)
+            if info['elevation'] is None:
+                print('Elevation of volcano ' + str(volc_id) + ' not available in the ESP database')
+    except Exception as e:
+        print('Unable to read the ESP database (' + url + '): ' + str(e))
+    if None in info.values():
+        print('Retrieving information from the Smithsonian Institution database')
+        try:
+            with urllib.request.urlopen(SMITHSONIAN_URL, timeout=120) as response:
+                gvp_data = response.read().decode('utf-8', errors='replace')
+            url_volc_id = '"https://volcano.si.edu/volcano.cfm?vn=' + str(volc_id) + '"'
+            for line in gvp_data.splitlines():
+                if url_volc_id in line:
+                    data_to_read = line.split(url_volc_id)[1].split('</Data></Cell><Cell>')
+                    for key, cell in (('latitude', 9), ('longitude', 10), ('elevation', 11)):
+                        if info[key] is None:
+                            info[key] = float(data_to_read[cell].split('<Data ss:Type="Number">')[1])
+                    break
+            else:
+                print('Volcano ID ' + str(volc_id) + ' not found in the Smithsonian Institution database')
+        except Exception as e:
+            print('Unable to read the Smithsonian Institution database: ' + str(e))
+    return info
 
 
 def read_arguments():
     parser = argparse.ArgumentParser(description='Input data', 
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument('-M', '--mode', default='reanalysis', help='Possible options: reanalysis, forecast, inversion. '
-                        'If reanalysis or inversion, either ERA5 or WST options should be on. \n If forecast, GFS data '
-                        'will be downloaded and processed')
+    parser.add_argument('-M', '--mode', required=True, default=argparse.SUPPRESS,
+                        help='Mandatory. Possible options: reanalysis, forecast, inversion. If reanalysis or '
+                        'inversion, either ERA5 or WST options should be on. \n If forecast, GFS data will be '
+                        'downloaded and processed')
     parser.add_argument('-RT', '--run_type', default='new', help='Specify if the simulation is a new one or a restart. '
                         'Possible options are: new, restart')
     parser.add_argument('-CS', '--continuous_simulation', default='False', help='Specify if the simulation is '
@@ -114,46 +368,28 @@ def read_arguments():
     if era5_on_in and wrf_on_in:
         print('ERROR. It is not possible to use both ERA5 and WRF reanalysis data')
         sys.exit()
-    if volc_lat_in == 999 and volc_lon_in == 999 and elevation_in == 999:
-        try:
-            database = pd.read_excel('https://webapps.bgs.ac.uk/research/volcanoes/esp/volcanoExport.xlsx',
-                                     sheet_name='volcanoes',)
-            nrows = database.shape[0]
-            row = 0
-            while True:
-                if database['SMITHSONIAN_ID'][row] == volc_id:
-                    elevation_in = database['ELEVATION_m'][row]
-                    volc_lat_in = database['LATITUDE'][row]
-                    volc_lon_in = database['LONGITUDE'][row]
-                    break
-                else:
-                    row += 1
-                    if row >= nrows:
-                        raise NameError('Volcano ID not found')
-        except NameError:
-            print('Unable to retrieve volcano information from the ESPs database and no location information have been '
-                  'provided')
-        except Exception as e:
-            print("An error occurred: 'https://webapps.bgs.ac.uk/research/volcanoes/esp/volcanoExport.xlsx not found")
-            print("Retrieving information from the Smithsonian Institute database")
-            try:
-                urllib.request.urlretrieve('https://volcano.si.edu/database/list_volcano_holocene_excel.cfm',
-                                           'GVP_Volcano_List_Holocene.xml')
-                url_volc_id = '"https://volcano.si.edu/volcano.cfm?vn=' + str(volc_id) + '"'
-                with open('GVP_Volcano_List_Holocene.xml', 'r') as GVP_file:
-                    for line in GVP_file:
-                        if url_volc_id in line:
-                            data_to_read = line.split(url_volc_id)[1]
-                            data_to_read = data_to_read.split('</Data></Cell><Cell>')
-                            volc_lat_in = data_to_read[9]
-                            volc_lat_in = float(volc_lat_in.split('<Data ss:Type="Number">')[1])
-                            volc_lon_in = data_to_read[10]
-                            volc_lon_in = float(volc_lon_in.split('<Data ss:Type="Number">')[1])
-                            elevation_in = data_to_read[11]
-                            elevation_in = float(elevation_in.split('<Data ss:Type="Number">')[1])
-            except Exception as e:
-                print("An error occurred:", e)
-                sys.exit()
+    if 999 in (volc_lat_in, volc_lon_in, elevation_in):
+        # Retrieve the missing volcano information (latitude, longitude, elevation) from the volcano ID. The values
+        # provided with -LAT, -LON and -EL are kept
+        if volc_id == 999:
+            print('ERROR. Please provide the volcano ID (-V --volc) or its latitude, longitude and elevation '
+                  '(-LAT, -LON, -EL)')
+            sys.exit()
+        volcano_info = get_volcano_info(volc_id)
+        if volc_lat_in == 999:
+            volc_lat_in = volcano_info['latitude']
+        if volc_lon_in == 999:
+            volc_lon_in = volcano_info['longitude']
+        if elevation_in == 999:
+            elevation_in = volcano_info['elevation']
+        missing = [name for name, value in (('latitude', volc_lat_in), ('longitude', volc_lon_in),
+                                            ('elevation', elevation_in)) if value is None or value == 999]
+        if missing:
+            print('ERROR. Unable to retrieve the ' + ', '.join(missing) + ' of volcano ' + str(volc_id) +
+                  ' from the ESP and Smithsonian databases. Please provide it with -LAT, -LON, -EL')
+            sys.exit()
+        print('Volcano ' + str(volc_id) + ': latitude ' + str(volc_lat_in) + ', longitude ' + str(volc_lon_in) +
+              ', elevation ' + str(elevation_in) + ' m')
     sampled_days_in = []
     sampled_months_in = []
     sampled_years_in = []
@@ -272,14 +508,10 @@ def read_arguments():
 def automatic_weather(analysis_start_in):
     def era5_retrieve(lon_source, lat_source, retrieved_day):
         def era5_request_pressure(folder_grib, year_pl, month_pl, day_pl):
-            import cdsapi
-
             print('Downloading file from ERA5 database')
-            check_pl_era5 = 1
             grib_file = os.path.join(folder_grib, 'pressure_levels.grib')
             try:
                 dataset = 'reanalysis-era5-pressure-levels'
-                c = cdsapi.Client(verify=False)
                 print('Retrieving pressure-levels data')
                 request = {
                         'pressure_level': [
@@ -357,25 +589,21 @@ def automatic_weather(analysis_start_in):
                         'year': [year_pl],
                         'day': [day_pl],
                         'month': [month_pl],
-                        'area': [area],
+                        'area': area,
                         'data_format': 'grib',
                         "download_format": "unarchived"
                     }
-                c.retrieve(dataset, request, grib_file)#.download()
-            except (Exception, ConnectionError):
-                print('Unable to retrieve ERA5 pressure level data')
+                check_pl_era5 = 1 if era5_download(dataset, request, grib_file) else 0
+            except Exception as error:
+                print('Unable to retrieve ERA5 pressure level data: ' + repr(error))
                 check_pl_era5 = 0
             return check_pl_era5
 
         def era5_request_single(folder_grib, year_sl, month_sl, day_sl):
-            import cdsapi
-
             print('Downloading file from ERA5 database')
-            check_sl_era5 = 1
             grib_file = os.path.join(folder_grib, 'surface.grib')
             try:
                 dataset = 'reanalysis-era5-single-levels'
-                c = cdsapi.Client(verify=False)
                 print('Retrieving single levels data')
                 request = {
                         'variable': [
@@ -415,12 +643,12 @@ def automatic_weather(analysis_start_in):
                         'year': [year_sl],
                         'day': [day_sl],
                         'month': [month_sl],
-                        'area': [area],
+                        'area': area,
                         'data_format': 'grib',
                     }
-                c.retrieve(dataset, request, grib_file)
-            except (Exception, ConnectionError):
-                print('Unable to retrieve ERA5 single level data')
+                check_sl_era5 = 1 if era5_download(dataset, request, grib_file) else 0
+            except Exception as error:
+                print('Unable to retrieve ERA5 single level data: ' + repr(error))
                 check_sl_era5 = 0
             return check_sl_era5
 
@@ -813,318 +1041,188 @@ def automatic_weather(analysis_start_in):
                 simulation_day += timedelta(hours=1)
 
     def prepare_diagno_files(data_folder_diagno, year_diagno, month_diagno, day_diagno):
+        """Prepare preupr.dat, presfc.dat and diagno.inp from the ERA5 or GFS data at the vent location. Returns the
+        hourly T2m, surface temperature and surface pressure, or empty lists if the data cannot be processed"""
 
-        def extract_wrf_data():
-            import netCDF4
-            # Inserire prima un controllo sui time step disponibili
-            print('Ciao')
+        def extract_grib_profile(wtfile_profile):
+            """Vertical profile on the pressure levels above the vent: list of (height above the vent [m], u [m/s],
+            v [m/s], T [K]) sorted by height. The variables are matched by pressure level"""
+            levels = {}
+            with open(wtfile_profile, 'r', encoding='utf-8', errors='surrogateescape') as file_profile:
+                for line_profile in file_profile:
+                    fields = line_profile.split(':')
+                    if len(fields) < 5 or 'val=' not in line_profile:
+                        continue
+                    if 'mb' not in fields[4] or ' mb ' in fields[4]:
+                        continue
+                    value = float(line_profile.split('val=')[1])
+                    level = levels.setdefault(fields[4], {})
+                    if fields[3] == 'UGRD':
+                        level['u'] = value
+                    elif fields[3] == 'VGRD':
+                        level['v'] = value
+                    elif fields[3] == 'GP':
+                        level['hgt'] = value / 9.8066
+                    elif fields[3] == 'HGT':
+                        level['hgt'] = value
+                    elif fields[3] == 'TMP':
+                        level['t'] = value
+            profile_out = sorted((level['hgt'] - elevation, level['u'], level['v'], level['t'])
+                                 for level in levels.values()
+                                 if all(key in level for key in ('hgt', 'u', 'v', 't')) and level['hgt'] > elevation)
+            if not profile_out:
+                raise ValueError('No pressure level above the vent in ' + wtfile_profile)
+            return profile_out
 
-        def extract_grib_data(folder_profile, validity_profile, wtfile_profile):
-            from math import atan2, pi
-
-            file_profile = open(wtfile_profile, 'r', encoding='utf-8', errors='surrogateescape')
-            records1 = []
-            records2 = []
-            nrecords = 0
-            for line_profile in file_profile:
-                nrecords += 1
-                records1.append(line_profile.split(':'))
-                records2.append(line_profile.split('val='))
-            u_tmp = []
-            v_tmp = []
-            hgt_tmp = []
-            t_tmp = []
-            u_profile = []
-            v_profile = []
-            t_profile = []
-            wind_profile = []
-            direction_profile = []
-            hgt_profile = []
-            i_record = 0
-            while i_record < nrecords:
-                if 'mb' in records1[i_record][4] and ' mb ' not in records1[i_record][4]:
-                    if records1[i_record][3] == 'UGRD':
-                        u_tmp.append(float(records2[i_record][1]))
-                    elif records1[i_record][3] == 'VGRD':
-                        v_tmp.append(float(records2[i_record][1]))
-                    elif records1[i_record][3] == 'GP':
-                        hgt_tmp.append(float(records2[i_record][1]) / 9.8066)
-                    elif records1[i_record][3] == 'HGT':
-                        hgt_tmp.append(float(records2[i_record][1]))
-                    elif records1[i_record][3] == 'TMP':
-                        t_tmp.append(float(records2[i_record][1]))
-                i_record += 1
-            j = 0
-            for i_profile in range(len(u_tmp) - 1, -1, -1):
-                if hgt_tmp[i_profile] > elevation:
-                    hgt_profile.append(hgt_tmp[i_profile] - elevation)
-                    u_profile.append(u_tmp[i_profile])
-                    v_profile.append(v_tmp[i_profile])
-                    t_profile.append(t_tmp[i_profile])
-                    wind_profile.append((u_profile[j] ** 2 + v_profile[j] ** 2) ** 0.5)
-                    wind_dir_degrees = atan2(u_profile[j], v_profile[j]) * 180 / pi
-                    direction_profile.append(wind_dir_degrees + 180)
-                    j += 1
-                    if j > 19:
-                        break
-                else:
-                    continue
-            prof_file = os.path.join(folder_profile, 'profile_data_' + validity_profile + '.txt')
-            wt_output = open(prof_file, 'w', encoding='utf-8', errors='surrogateescape')
-            wt_output.write('HGT[m abg] U[m/s]     V[m/s]  WIND[m/s]  WIND_DIR[deg]      T[K]\n')
-            for i_profile in range(j - 1, -1, -1):
-                wt_output.write('%8.2f %8.2f %10.2f %10.2f %10.2f %10.2f\n' % (hgt_profile[i_profile],
-                                                                               u_profile[i_profile],
-                                                                               v_profile[i_profile],
-                                                                               wind_profile[i_profile],
-                                                                               direction_profile[i_profile],
-                                                                               t_profile[i_profile]))
-            wt_output.close()
-            gamma_pl_profile = -(t_profile[-1] - t_profile[0]) / ((hgt_profile[-1] - hgt_profile[0]) / 1000)
-            return wind_profile, direction_profile, hgt_profile, gamma_pl_profile
-
-        def extract_grib_data_sl(folder_sl, validity_sl, wtfile_sl):
-            from math import atan2, pi
-
-            file_sl = open(wtfile_sl, 'r', encoding='utf-8', errors='surrogateescape')
-            records1 = []
-            records2 = []
+        def extract_grib_surface(wtfile_sl):
+            """10 m wind components, 2 m temperature, surface (ERA5: soil level 1) temperature and surface pressure"""
             u_sl = None
             v_sl = None
             t2m_sl = None
             pz0_sl = None
             tz0_sl = None
-            nrecords = 0
-            for line_sl in file_sl:
-                nrecords += 1
-                records1.append(line_sl.split(':'))
-                records2.append(line_sl.split('val='))
-            i_sl = 0
-            if mode == 'reanalysis' or mode == 'inversion':
-                while i_sl < nrecords:
-                    if records1[i_sl][3] == 'UGRD':
-                        u_sl = float(records2[i_sl][1])
-                    elif records1[i_sl][3] == 'VGRD':
-                        v_sl = float(records2[i_sl][1])
-                    elif records1[i_sl][3] == 'TMP':
-                        t2m_sl = float(records2[i_sl][1])
-                    elif records1[i_sl][3] == 'PRES':
-                        pz0_sl = float(records2[i_sl][1])
+            with open(wtfile_sl, 'r', encoding='utf-8', errors='surrogateescape') as file_sl:
+                lines_sl = [line_sl for line_sl in file_sl if 'val=' in line_sl and len(line_sl.split(':')) > 4]
+            for line_sl in lines_sl:
+                fields = line_sl.split(':')
+                value = float(line_sl.split('val=')[1])
+                if mode == 'reanalysis' or mode == 'inversion':
+                    if fields[3] == 'UGRD':
+                        u_sl = value
+                    elif fields[3] == 'VGRD':
+                        v_sl = value
+                    elif fields[3] == 'TMP':
+                        t2m_sl = value
+                    elif fields[3] == 'PRES':
+                        pz0_sl = value
                     else:
-                        tz0_sl = float(records2[i_sl][1])
-                    i_sl += 1
-            else:
-                while i_sl < nrecords:
-                    if records1[i_sl][3] == 'UGRD' and records1[i_sl][4] == '10 m above ground':
-                        u_sl = float(records2[i_sl][1])
-                    elif records1[i_sl][3] == 'VGRD' and records1[i_sl][4] == '10 m above ground':
-                        v_sl = float(records2[i_sl][1])
-                    elif records1[i_sl][3] == 'TMP' and records1[i_sl][4] == '2 m above ground':
-                        t2m_sl = float(records2[i_sl][1])
-                    elif records1[i_sl][3] == 'PRES' and records1[i_sl][4] == 'surface':
-                        pz0_sl = float(records2[i_sl][1])
-                    elif records1[i_sl][3] == 'TMP' and records1[i_sl][4] == 'surface':
-                        tz0_sl = float(records2[i_sl][1])
-                    i_sl += 1
+                        tz0_sl = value
+                else:
+                    if fields[3] == 'UGRD' and fields[4] == '10 m above ground':
+                        u_sl = value
+                    elif fields[3] == 'VGRD' and fields[4] == '10 m above ground':
+                        v_sl = value
+                    elif fields[3] == 'TMP' and fields[4] == '2 m above ground':
+                        t2m_sl = value
+                    elif fields[3] == 'PRES' and fields[4] == 'surface':
+                        pz0_sl = value
+                    elif fields[3] == 'TMP' and fields[4] == 'surface':
+                        tz0_sl = value
             if u_sl is None or v_sl is None or t2m_sl is None or pz0_sl is None or tz0_sl is None:
-                print('Unable to read all necessary meteorological parameters from ' + wtfile_sl_location_step)
-                sys.exit()
-            wind_sl_in = (u_sl ** 2 + v_sl ** 2) ** 0.5
-            wind_dir_degrees = atan2(u_sl, v_sl) * 180 / pi
-            direction_sl_in = wind_dir_degrees + 180
-            prof_file = os.path.join(folder_sl, 'data_location_data_' + validity_sl + '.txt')
-            wt_output = open(prof_file, 'w', encoding='utf-8', errors='surrogateescape')
-            wt_output.write('    U[m/s]     V[m/s]  WIND[m/s]  WIND_DIR[deg]    T2m[K]    Tz0[K]   Pz0[Pa]\n')
-            wt_output.write('%10.2f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f\n' % (u_sl, v_sl, wind_sl_in,
-                                                                                    direction_sl_in, t2m_sl, tz0_sl,
-                                                                                    pz0_sl))
-            wt_output.close()
-            gamma_sl_in = (t2m_sl - tz0_sl) / 2.0
-            return u_sl, v_sl, t2m_sl, wind_sl_in, direction_sl_in, tz0_sl, gamma_sl_in, pz0_sl
+                raise ValueError('Unable to read all necessary meteorological parameters from ' + wtfile_sl)
+            return u_sl, v_sl, t2m_sl, tz0_sl, pz0_sl
 
-        files_list = os.listdir(data_folder_diagno)
-        path = os.path.normpath(data_folder_diagno)
-        splitted_path = path.split(os.sep)
-        retrieved_day_s = splitted_path[-1]
-        profile_data_files = []
-        surface_data_files = []
-        for file in files_list:
-            if 'profile_' in file and 'profile_' + year_diagno + month_diagno + day_diagno + '.txt' != file:
-                profile_data_files.append(file)
-            if 'data_location_' in file and 'data_location_' + year_diagno + month_diagno + day_diagno + '.txt' != file:
-                surface_data_files.append(file)
-        profile_data_files = sorted(profile_data_files)
-        surface_data_files = sorted(surface_data_files)
-        wind_direction_string = ''
-        wind_speed_string = ''
-        heights_string = ''
-        gamma_string_1 = ''
-        gamma_string_2 = ''
-        gamma_string_3 = ''
-        tref_vector = []
-        tsoil_vector = []
-        press_vector = []
+        def gamma_from_profile(profile_in, t2m_in):
+            """Temperature gradient (K/km) between 2 m and GAMMA_LAYER_TOP above the ground"""
+            points = [(2.0, t2m_in)] + [(level[0], level[3]) for level in profile_in if level[0] > 2.0]
+            if len(points) < 2:
+                raise ValueError('No temperature above 2 m to calculate GAMMA')
+            z_top, t_top = points[-1]
+            for (z_low, t_low), (z_high, t_high) in zip(points[:-1], points[1:]):
+                if z_low <= GAMMA_LAYER_TOP <= z_high:
+                    z_top = GAMMA_LAYER_TOP
+                    t_top = t_low + (t_high - t_low) * (GAMMA_LAYER_TOP - z_low) / (z_high - z_low)
+                    break
+            return limit_gamma((t_top - t2m_in) / ((z_top - 2.0) / 1000))
+
+        def upper_levels(profile_in, u10_in, v10_in):
+            """Levels of preupr.dat (height [m above the ground], direction [deg], speed [m/s]): the levels below and at
+            NWP_SURFACE_WIND_HEIGHT from the 10 m wind, then the pressure levels, in increasing order of height"""
+            speed10, direction10 = wind_speed_direction(u10_in, v10_in)
+            levels_out = [(height, direction10, speed10 * power_law_factor(NWP_SURFACE_WIND_HEIGHT, height))
+                          for height in NWP_LOW_LEVELS + [int(NWP_SURFACE_WIND_HEIGHT)]]
+            for height, u_level, v_level, _ in profile_in:
+                if int(round(height)) <= levels_out[-1][0]:
+                    continue
+                speed_level, direction_level = wind_speed_direction(u_level, v_level)
+                if speed_level >= MAX_PREUPR_WIND_SPEED or len(levels_out) - len(NWP_LOW_LEVELS) - 1 >= \
+                        N_PRESSURE_LEVELS:
+                    break
+                levels_out.append((int(round(height)), direction_level, speed_level))
+            return levels_out
+
+        day_key = year_diagno + month_diagno + day_diagno
+        retrieved_day_s = os.path.normpath(data_folder_diagno).split(os.sep)[-1]
         if wrf_on:
-            wind, direction, height, gamma_pl, u, v, t2m, wind_sl, direction_sl, tz0, gamma_sl, pz0 = extract_wrf_data()
+            raise NotImplementedError('WRF data are not supported yet')
+        profile_files = {}
+        surface_files = {}
+        for file in os.listdir(data_folder_diagno):
+            for pattern, files_dict in ((r'profile_(\d{10})\.txt', profile_files),
+                                        (r'data_location_(\d{10})\.txt', surface_files)):
+                match = re.fullmatch(pattern, file)
+                if match and match.group(1).startswith(day_key):
+                    files_dict[match.group(1)] = os.path.join(data_folder_diagno, file)
+        if mode == 'reanalysis' or mode == 'inversion':
+            surface_source = surface_files
+        else:
+            surface_source = profile_files  # The GFS files contain both the pressure levels and the surface data
+        validities = [day_key + '{:02d}'.format(hour_v) for hour_v in range(24)]
         try:
-            diagno_preupr = open(os.path.join(data_folder_diagno, 'preupr.dat'), 'w', encoding='utf-8',
-                                 errors='surrogateescape',)
-            diagno_preupr.write(str(n_stations) + '        NSTA\n')
-            diagno_preupr.write('20         LEVELS\n')
-            diagno_preupr.write('0          NSTRHR\n')
-            diagno_preupr.write('23         NENDHR\n')
-            diagno_preupr.write('0.5          TDIF\n')
-            diagno_preupr.write('9          NCELL\n')
-            diagno_preupr.write('0. 1. 2. 5. 10. 20. 50. 100. 250. 500.  CELLZB\n')
-            diagno_preupr.write(year_diagno[2:4] + '       KYEAR\n')
-            diagno_preupr.write(str(int(month_diagno)) + '       KMONTH\n')
-            diagno_preupr.write(str(int(day_diagno)) + '       KDAY\n')
-            diagno_preupr.write('2          IOPT\n')
-            diagno_preupr.write('ST01' + ' ' + '{0:7.1f}'.format(easting / 1000) + '{0:7.1f}'.format(northing / 1000) +
-                                '{0:7.1f}'.format(elevation) + '\n')
-            for file in profile_data_files:
-                validity = file.split('profile_')[1]
-                validity = validity.split('.txt')[0]
-                year_diagno = validity[0:4]
-                month_diagno = validity[4:6]
-                day_diagno = validity[6:8]
-                hour = validity[8:10]
-                wtfile_prof_step = os.path.join(data_folder_diagno, file)
-                # Extract and elaborate weather data
-                wind, direction, height, gamma_pl = extract_grib_data(data_folder_diagno, validity, wtfile_prof_step)
-                for i_wind in range(0, len(wind) - 1):
-                    try:
-                        heights_string += '{:>5}'.format(str(int(round(height[i_wind]))))
-                    except TypeError:
-                        heights_string += '   -1'
-                    try:
-                        if wind[i_wind] > 50:  # This is the maximum speed limit accepted by DIAGNO
-                            wind_speed_string += '   -1'
-                        else:
-                            wind_speed_string += '{:>5}'.format(str(int(round(wind[i_wind] * 10))))
-                    except TypeError:
-                        wind_speed_string += '   -1'
-                    try:
-                        wind_direction_string += '{:>5}'.format(str(int(round(direction[i_wind]))))
-                    except TypeError:
-                        wind_direction_string += '   -1'
-                diagno_preupr.write('{:2}'.format(year_diagno[2:4]) + '{:>2}'.format(str(int(month_diagno))) +
-                                    '{:>2}'.format(str(int(day_diagno))) + 'ST01' + ' ' + hour + '00' + ' ' + 'MET' +
-                                    heights_string + '\n')
-                diagno_preupr.write('{:2}'.format(year_diagno[2:4]) + '{:>2}'.format(str(int(month_diagno))) +
-                                    '{:>2}'.format(str(int(day_diagno))) + 'ST01' + ' ' + hour + '00' + ' ' + 'DEG' +
-                                    wind_direction_string + '\n')
-                diagno_preupr.write('{:2}'.format(year_diagno[2:4]) + '{:>2}'.format(str(int(month_diagno))) +
-                                    '{:>2}'.format(str(int(day_diagno))) + 'ST01' + ' ' + hour + '00' + ' ' + 'MPS' +
-                                    wind_speed_string + '\n')
-                wind_direction_string = ''
-                wind_speed_string = ''
-                heights_string = ''
-            wind_direction_sl_string = ''
-            wind_speed_sl_string = ''
-            um_string_1 = ''
-            um_string_2 = ''
-            um_string_3 = ''
-            vm_string_1 = ''
-            vm_string_2 = ''
-            vm_string_3 = ''
-            tinf = 0
-            if mode == 'reanalysis' or mode == 'inversion':
-                files_to_iterate = surface_data_files
-                file_keyword = 'data_location_'
-            else:
-                files_to_iterate = profile_data_files
-                file_keyword = 'profile_'
-            for file in files_to_iterate:
-                validity = file.split(file_keyword)[1]
-                validity = validity.split('.txt')[0]
-                year_diagno = validity[0:4]
-                month_diagno = validity[4:6]
-                day_diagno = validity[6:8]
-                # hour = validity[8:10]
-                wtfile_sl_location_step = os.path.join(data_folder_diagno, file)
-                u, v, t2m, wind_sl, direction_sl, tz0, gamma_sl, pz0 = extract_grib_data_sl(data_folder_diagno,
-                                                                                            validity,
-                                                                                            wtfile_sl_location_step)
-                tinf += 0.5 * (tz0 + t2m)
+            missing_hours = [validity[8:10] for validity in validities
+                             if validity not in profile_files or validity not in surface_source]
+            if missing_hours:
+                raise ValueError('missing weather data for the hours ' + ', '.join(missing_hours) + ' UTC')
+            tref_vector = []
+            tsoil_vector = []
+            press_vector = []
+            gamma_values = []
+            um_values = []
+            vm_values = []
+            surface_directions = []
+            surface_speeds = []
+            hourly_levels = []
+            sfc_factor = surface_wind_factor(NWP_SURFACE_WIND_HEIGHT)
+            for validity in validities:
+                profile = extract_grib_profile(profile_files[validity])
+                u10, v10, t2m, tz0, pz0 = extract_grib_surface(surface_source[validity])
                 tref_vector.append(t2m)
                 tsoil_vector.append(tz0)
                 press_vector.append(pz0)
-                # Extract and elaborate weather data
-                try:
-                    wind_speed_sl_string += '{:>3}'.format(str(int(round(wind_sl * 10))))
-                except TypeError:
-                    wind_speed_sl_string += ' -1'
-                try:
-                    wind_direction_sl_string += '{:>3}'.format(str(int(round(direction_sl))))
-                except TypeError:
-                    wind_direction_sl_string += ' -1'
-                if len(um_string_1) < 48:
-                    um_string_1 += '{:<6.1f}'.format(u)
-                else:
-                    if len(um_string_2) < 48:
-                        um_string_2 += '{:<6.1f}'.format(u)
-                    else:
-                        um_string_3 += '{:<6.1f}'.format(u)
-                if len(vm_string_1) < 48:
-                    vm_string_1 += '{:<6.1f}'.format(v)
-                else:
-                    if len(vm_string_2) < 48:
-                        vm_string_2 += '{:<6.1f}'.format(v)
-                    else:
-                        vm_string_3 += '{:<6.1f}'.format(v)
-                if len(gamma_string_1) < 56:
-                    gamma_string_1 += '{:<7.1f}'.format(gamma_sl)
-                else:
-                    if len(gamma_string_2) < 56:
-                        gamma_string_2 += '{:<7.1f}'.format(gamma_sl)
-                    else:
-                        gamma_string_3 += '{:<7.1f}'.format(gamma_sl)
-            tinf = tinf / float(len(profile_data_files))
-            str_tinf = '{:<4.1f}'.format(tinf)
-            str_tinf += '       TINF\n'
-            um_string_1 += '     UM\n'
-            um_string_2 += '     UM\n'
-            um_string_3 += '     UM\n'
-            vm_string_1 += '     VM\n'
-            vm_string_2 += '     VM\n'
-            vm_string_3 += '     VM\n'
-            gamma_string_1 += '         GAMMA (K/km)\n'
-            gamma_string_2 += '         GAMMA (K/km)\n'
-            gamma_string_3 += '         GAMMA (K/km)\n'
-            # Memorize the needed records in the original presfc.dat
-            try:
-                presfc_file_records = []
-                diagno_presfc = open(os.path.join(data_folder_diagno, 'presfc.dat'), 'r', encoding='utf-8',
-                                     errors='surrogateescape',)
-                for line_presfc in diagno_presfc:
-                    presfc_file_records.append(line_presfc)
-                diagno_presfc.close()
-                os.remove('presfc.dat')
-                diagno_presfc = open(os.path.join(data_folder_diagno, 'presfc.dat'), 'w', encoding='utf-8',
-                                     errors='surrogateescape',)
-                diagno_presfc.write(str(n_stations) + '        NSTA\n')
-                diagno_presfc.write('0        NSTRHR\n')
-                diagno_presfc.write('23       NENDHR\n')
-                diagno_presfc.write('0.5      TDIF\n')
-                diagno_presfc.write(year_diagno[2:4] + '       KYEAR\n')
-                diagno_presfc.write(str(int(month_diagno)) + '       KMONTH\n')
-                diagno_presfc.write(str(int(day_diagno)) + '       KDAY\n')
-                diagno_presfc.write(presfc_file_records[7])
-                diagno_presfc.write('ST02' + '  ' + '{0:7.1f}'.format(easting / 1000) +
-                                    '{0:7.1f}'.format(northing / 1000) + '\n')
-                diagno_presfc.write(presfc_file_records[8])
-                diagno_presfc.write(presfc_file_records[9])
-                diagno_presfc.write('{:2}'.format(year_diagno[2:4]) + '{:>2}'.format(str(int(month_diagno))) +
-                                    '{:>2}'.format(str(int(day_diagno))) + '  ST02' + '  WD' + '  DEG  ' +
-                                    wind_direction_sl_string + '\n')
-                diagno_presfc.write('{:2}'.format(year_diagno[2:4]) + '{:>2}'.format(str(int(month_diagno))) +
-                                    '{:>2}'.format(str(int(day_diagno))) + '  ST02' + '  WS' + '  MPS  ' +
-                                    wind_speed_sl_string + '\n')
-            except BaseException:
-                diagno_presfc = open(os.path.join(data_folder_diagno, 'presfc.dat'), 'w', encoding='utf-8',
-                                     errors='surrogateescape',)
-                diagno_presfc.write(str(n_stations) + '        NSTA\n')
+                gamma_values.append(gamma_from_profile(profile, t2m))
+                um_values.append(u10 * sfc_factor)
+                vm_values.append(v10 * sfc_factor)
+                speed_sfc, direction_sfc = wind_speed_direction(u10 * sfc_factor, v10 * sfc_factor)
+                surface_directions.append(direction_sfc)
+                surface_speeds.append(speed_sfc)
+                hourly_levels.append(upper_levels(profile, u10, v10))
+            # Same number of levels in all hours, as required by preupr
+            n_levels = min(len(levels) for levels in hourly_levels)
+            if n_levels <= len(NWP_LOW_LEVELS) + 1:
+                raise ValueError('no pressure level available above ' + str(NWP_SURFACE_WIND_HEIGHT) + ' m above the '
+                                 'vent')
+            tinf = sum(0.5 * (t_ref + t_soil) for t_ref, t_soil in zip(tref_vector, tsoil_vector)) / 24
+            date_record = '{:2}'.format(year_diagno[2:4]) + '{:>2}'.format(str(int(month_diagno))) + \
+                '{:>2}'.format(str(int(day_diagno)))
+            with open(os.path.join(data_folder_diagno, 'preupr.dat'), 'w', encoding='utf-8',
+                      errors='surrogateescape') as diagno_preupr:
+                diagno_preupr.write('1          NSTA\n')
+                diagno_preupr.write(str(n_levels) + '         LEVELS\n')
+                diagno_preupr.write('0          NSTRHR\n')
+                diagno_preupr.write('23         NENDHR\n')
+                diagno_preupr.write('0.5          TDIF\n')
+                diagno_preupr.write(str(len(DIAGNO_CELLZB) - 1) + '          NCELL\n')
+                diagno_preupr.write(' '.join('{:g}.'.format(height) for height in DIAGNO_CELLZB) + '  CELLZB\n')
+                diagno_preupr.write(year_diagno[2:4] + '       KYEAR\n')
+                diagno_preupr.write(str(int(month_diagno)) + '       KMONTH\n')
+                diagno_preupr.write(str(int(day_diagno)) + '       KDAY\n')
+                diagno_preupr.write('2          IOPT\n')
+                # The heights of the levels are already above the ground (vent), hence the elevation of the station is
+                # 0: preupr subtracts it from the heights
+                diagno_preupr.write('ST01' + ' ' + '{0:7.1f}'.format(easting / 1000) +
+                                    '{0:7.1f}'.format(northing / 1000) + '{0:7.1f}'.format(0.0) + '\n')
+                for validity, levels in zip(validities, hourly_levels):
+                    levels = levels[:n_levels]
+                    header = date_record + 'ST01' + ' ' + validity[8:10] + '00' + ' '
+                    diagno_preupr.write(header + 'MET' + ''.join('{:>5}'.format(level[0]) for level in levels) +
+                                        '\n')
+                    diagno_preupr.write(header + 'DEG' + ''.join('{:>5}'.format(int(round(level[1])) % 360)
+                                                                  for level in levels) + '\n')
+                    diagno_preupr.write(header + 'MPS' + ''.join('{:>5}'.format(int(round(level[2] * 10)))
+                                                                  for level in levels) + '\n')
+            with open(os.path.join(data_folder_diagno, 'presfc.dat'), 'w', encoding='utf-8',
+                      errors='surrogateescape') as diagno_presfc:
+                diagno_presfc.write('1        NSTA\n')
                 diagno_presfc.write('0        NSTRHR\n')
                 diagno_presfc.write('23       NENDHR\n')
                 diagno_presfc.write('0.5      TDIF\n')
@@ -1133,245 +1231,177 @@ def automatic_weather(analysis_start_in):
                 diagno_presfc.write(str(int(day_diagno)) + '       KDAY\n')
                 diagno_presfc.write('ST02' + '  ' + '{0:7.1f}'.format(easting / 1000) +
                                     '{0:7.1f}'.format(northing / 1000) + '\n')
-                diagno_presfc.write('{:2}'.format(year_diagno[2:4]) + '{:>2}'.format(str(int(month_diagno))) +
-                                    '{:>2}'.format(str(int(day_diagno))) + '  ST02' + '  WD' + '  DEG  ' +
-                                    wind_direction_sl_string + '\n')
-                diagno_presfc.write('{:2}'.format(year_diagno[2:4]) + '{:>2}'.format(str(int(month_diagno))) +
-                                    '{:>2}'.format(str(int(day_diagno))) + '  ST02' + '  WS' + '  MPS  ' +
-                                    wind_speed_sl_string + '\n')
-            try:
-                diagno_records = []
-                diagno = open(os.path.join(data_folder_diagno, 'diagno.inp'), 'r', encoding='utf-8',
-                              errors='surrogateescape',)
-                for line_diagno in diagno:
-                    diagno_records.append(line_diagno)
-                diagno_records[6] = '0. 1. 2. 5. 10. 20. 50. 100. 250. 500.  CELLZB\n'
-                diagno_records[12] = '    2         NWIND\n'
-                diagno_records[42] = gamma_string_1
-                diagno_records[43] = gamma_string_2
-                diagno_records[44] = gamma_string_3
-                diagno_records[47] = str_tinf
-                diagno_records[51] = um_string_1
-                diagno_records[52] = um_string_2
-                diagno_records[53] = um_string_3
-                diagno_records[54] = vm_string_1
-                diagno_records[55] = vm_string_2
-                diagno_records[56] = vm_string_3
-                with open(os.path.join(data_folder_diagno, 'diagno.inp'), 'w', encoding='utf-8',
-                          errors='surrogateescape',) as diagno:
-                    diagno.writelines(diagno_records)
-            except BaseException:
-                print('Unable to process diagno.inp')
-        except BaseException:
-            with open('log_weather.txt', 'a+', encoding='utf-8', errors='surrogateescape') as logger_diagno:
-                logger_diagno.write(datetime.datetime.strftime(datetime.datetime.utcnow(), '%Y-%m-%d-%H:%M:%S') +
-                             ' Unable to prepare DIAGNO input file for day ' + retrieved_day_s + '\n')
-        new_file_list = os.listdir(data_folder_diagno)
-        for file in new_file_list:
+                diagno_presfc.write(date_record + '  ST02' + '  WD' + '  DEG  ' +
+                                    presfc_values(surface_directions, surface_speeds)[0] + '\n')
+                diagno_presfc.write(date_record + '  ST02' + '  WS' + '  MPS  ' +
+                                    presfc_values(surface_directions, surface_speeds)[1] + '\n')
+            update_diagno_input(os.path.join(data_folder_diagno, 'diagno.inp'), 2, 1,
+                                diagno_zswind(NWP_SURFACE_WIND_HEIGHT), gamma_values, tinf, um_values, vm_values)
+        except Exception as error:
+            print('Unable to prepare the DIAGNO input files for day ' + retrieved_day_s + ': ' + repr(error))
+            write_weather_log('Unable to prepare DIAGNO input file for day ' + retrieved_day_s + ': ' + repr(error))
+            return [], [], []
+        for file in os.listdir(data_folder_diagno):
             if file.startswith('data_') or file.startswith('profile_') or file.startswith('weather_') or \
                     file.endswith('.grb'):
                 os.remove(os.path.join(data_folder_diagno, file))
         return tref_vector, tsoil_vector, press_vector
 
-    def extract_station_data(station_data_files_in, eastings_in, northings_in, zst_in, data_folder_in, time_in):
-        global n_stations
+    def presfc_values(directions_in, speeds_in):
+        """Records of the 24 hourly wind directions (deg) and speeds (m/s) of presfc.dat; None is a missing value. The
+        speeds above the limit of presfc (20 m/s) are written as missing"""
+        direction_string = ''
+        speed_string = ''
+        for direction_in, speed_in in zip(directions_in, speeds_in):
+            if direction_in is None or speed_in is None or speed_in < 0 or int(round(speed_in * 10)) > 200:
+                direction_string += ' -1'
+                speed_string += ' -1'
+            else:
+                direction_string += '{:>3}'.format(int(round(direction_in)) % 360)
+                speed_string += '{:>3}'.format(int(round(speed_in * 10)))
+        return direction_string, speed_string
+
+    def extract_station_data(station_data_files_in, eastings_in, northings_in, zst_in, zwind_in, data_folder_in,
+                             time_in):
+        """Prepare presfc.dat and diagno.inp from the weather stations. eastings_in and northings_in are in km, zst_in
+        and zwind_in are the heights (m above the ground) of the temperature sensor and of the anemometer. Returns the
+        hourly air temperature, soil temperature and pressure averaged over the stations, or empty lists"""
         import math
 
-        n_wt_stations = len(station_data_files_in)
-        wind_direction_station_strings = []
-        wind_speed_station_strings = []
-        stations_id = []
-        um_string_1 = ''
-        um_string_2 = ''
-        um_string_3 = ''
-        vm_string_1 = ''
-        vm_string_2 = ''
-        vm_string_3 = ''
-        gamma_string_1 = ''
-        gamma_string_2 = ''
-        gamma_string_3 = ''
-        um_avg = []
-        vm_avg = []
-        gamma_avg = []
+        def read_value(fields_in, index):
+            try:
+                value = float(fields_in[index])
+            except (ValueError, IndexError):
+                return None
+            return None if math.isnan(value) else value
+
+        try:
+            topography = read_topography(os.path.join(root, 'topography.grd'))
+        except (OSError, ValueError, IndexError) as error:
+            print('Unable to read topography.grd for the elevation of the weather stations: ' + repr(error))
+            topography = None
+        stations = []
+        for i_st, station_file in enumerate(station_data_files_in):
+            station = {'speed': [None] * 24, 'direction': [None] * 24, 'tref': [None] * 24, 'tsoil': [None] * 24,
+                       'press': [None] * 24, 'easting': eastings_in[i_st], 'northing': northings_in[i_st],
+                       'zst': zst_in[i_st], 'file': station_file, 'elevation': None}
+            if topography is not None:
+                station['elevation'] = topography_elevation(topography, eastings_in[i_st] * 1000,
+                                                            northings_in[i_st] * 1000)
+            hours_read = set()
+            with open(station_file, encoding='utf-8-sig', errors='surrogateescape') as file:
+                lines_wst = file.readlines()[1:]  # Skip header line
+            for line_wst in lines_wst:
+                fields = line_wst.strip().split(',')
+                try:
+                    record_time = datetime.datetime.strptime(fields[0][0:11], '%Y%m%d-%H')
+                except ValueError:
+                    continue
+                if record_time.date() != time_in.date() or record_time.hour in hours_read:
+                    continue  # Only the first record of each hour of the day is used
+                hour_wst = record_time.hour
+                hours_read.add(hour_wst)
+                wind_speed = read_value(fields, 3)
+                wind_direction = read_value(fields, 2)
+                if wind_speed is not None and wind_direction is not None and wind_speed >= 0:
+                    # Wind speed from km/h to m/s, brought to the height of the first DIAGNO cell
+                    station['speed'][hour_wst] = wind_speed / 3.6 * surface_wind_factor(zwind_in[i_st])
+                    station['direction'][hour_wst] = wind_direction % 360
+                t_air = read_value(fields, 1)
+                t_soil = read_value(fields, 5)
+                pressure = read_value(fields, 4)
+                if t_air is not None:
+                    station['tref'][hour_wst] = t_air + 273.15
+                    # When Tsoil is not available it is set equal to the air temperature
+                    station['tsoil'][hour_wst] = t_soil + 273.15 if t_soil is not None else t_air + 273.15
+                if pressure is not None:
+                    station['press'][hour_wst] = pressure * 100
+            if all(speed is None for speed in station['speed']):
+                print('No valid wind data available for the specified time interval in ' + station_file)
+                continue
+            stations.append(station)
+        if not stations:
+            write_weather_log('No valid weather station data for day ' + str(time_in))
+            return [], [], []
+        n_valid_stations = len(stations)
+        gamma_values = []
+        um_values = []
+        vm_values = []
         tref_vector = []
         tsoil_vector = []
         press_vector = []
-        um = [[0 for x in range(24)] for y in range(n_wt_stations)]
-        vm = [[0 for x in range(24)] for y in range(n_wt_stations)]
-        gamma = [[0 for x in range(24)] for y in range(n_wt_stations)]
+        tinf_values = []
+        gamma_methods = set()
+        for hour_wst in range(24):
+            winds = [wind_components(station['speed'][hour_wst], station['direction'][hour_wst])
+                     for station in stations if station['speed'][hour_wst] is not None]
+            if winds:
+                um_values.append(sum(wind[0] for wind in winds) / len(winds))
+                vm_values.append(sum(wind[1] for wind in winds) / len(winds))
+            else:
+                print('WARNING. No valid wind data at ' + '{:02d}'.format(hour_wst) + ':00 of day ' + str(time_in))
+                um_values.append(0.0)
+                vm_values.append(0.0)
+            with_t = [station for station in stations if station['tref'][hour_wst] is not None]
+            with_elevation = [station for station in with_t if station['elevation'] is not None]
+            station_heights = [station['elevation'] + station['zst'] for station in with_elevation]
+            if len(with_elevation) >= 2 and max(station_heights) - min(station_heights) >= \
+                    MIN_STATION_ELEVATION_RANGE:
+                gamma_values.append(limit_gamma(lapse_rate(station_heights, [station['tref'][hour_wst]
+                                                                             for station in with_elevation])))
+                gamma_methods.add('regression of the air temperature against the elevation of the stations')
+            else:
+                gammas = [(station['tref'][hour_wst] - station['tsoil'][hour_wst]) / (station['zst'] / 1000)
+                          for station in with_t if station['zst'] > 0]
+                gamma_values.append(limit_gamma(sum(gammas) / len(gammas)) if gammas else 0.0)
+                gamma_methods.add('air and soil temperatures')
+            for station in with_t:
+                tinf_values.append(0.5 * (station['tref'][hour_wst] + station['tsoil'][hour_wst]))
+            tref_vector.append(sum(station['tref'][hour_wst] for station in with_t) / len(with_t) if with_t else None)
+            tsoil_vector.append(sum(station['tsoil'][hour_wst] for station in with_t) / len(with_t) if with_t else
+                                None)
+            with_p = [station['press'][hour_wst] for station in stations if station['press'][hour_wst] is not None]
+            press_vector.append(sum(with_p) / len(with_p) if with_p else None)
+        print('GAMMA of day ' + str(time_in)[0:10] + ' calculated from the ' + ' and '.join(sorted(gamma_methods)))
+        # Hours without valid data are filled with the daily average (or standard values if no data are available)
+        for vector, default_value in ((tref_vector, 288.15), (tsoil_vector, 288.15), (press_vector, 101300.0)):
+            valid_values = [value for value in vector if value is not None]
+            if not valid_values:
+                print('WARNING. No valid data for some surface variables of day ' + str(time_in) + ', using ' +
+                      str(default_value))
+            fill_value = sum(valid_values) / len(valid_values) if valid_values else default_value
+            vector[:] = [fill_value if value is None else value for value in vector]
+        tinf = sum(tinf_values) / len(tinf_values) if tinf_values else 288.15
         year_start = str(time_in)[0:4]
         month_start = str(int(str(time_in)[5:7]))
         day_start = str(int(str(time_in)[8:10]))
-        ii = 0
-        tinf = 0
-        n_tinf = 0
-        for station_file in station_data_files_in:
-            file = open(station_file, encoding='utf-8', errors='surrogateescape')
-            records_wst = []
-            wind_direction_station_string = ''
-            wind_speed_station_string = ''
-            n_line = 1
-            for line_wst in file:
-                if n_line != 1:  # Skip header line
-                    records_wst.append(line_wst.split(','))
-                n_line += 1
-            jj = 0
-            for i_wst in range(0, len(records_wst)):
-                try:
-                    time_record = records_wst[i_wst][0][0:8]
-                    day_record = datetime.datetime.strptime(time_record, '%Y%m%d')
-                except ValueError:
-                    continue
-                if day_record == time_in:
-                    try:
-                        wind_speed = float(records_wst[i_wst][3]) * 0.28
-                        wind_station = int(round(float(records_wst[i_wst][3]) * 0.28 * 10))
-                        wind_speed_station_string += '{:>3}'.format(str(wind_station))
-                    except TypeError:
-                        wind_speed = 0
-                        wind_speed_station_string += ' -1'
-                    try:
-                        wind_direction = math.radians(float(records_wst[i_wst][2]))
-                        wind_direction_station = int(round(float(records_wst[i_wst][2])))
-                        wind_direction_station_string += '{:>3}'.format(str(wind_direction_station))
-                    except TypeError:
-                        wind_direction = 0
-                        wind_direction_station_string += ' -1'
-                    try:
-                        pressure = float(records_wst[i_wst][4]) * 100
-                    except TypeError:
-                        pressure = 101300
-                    press_vector.append(pressure)
-                    try:
-                        tref_wst = float(records_wst[i_wst][1]) + 273.15
-                    except ValueError:
-                        tref_wst = 273.15
-                    tref_vector.append(tref_wst)
-                    try:
-                        tsoil_wst = float(records_wst[i_wst][5]) + 273.15
-                    except ValueError:
-                        tsoil_wst = tref_wst
-                    if math.isnan(tsoil_wst):
-                        tsoil_wst = tref_wst
-                    tsoil_vector.append(tsoil_wst)
-                    try:
-                        um[ii][jj] = wind_speed * math.cos(wind_direction)
-                        vm[ii][jj] = wind_speed * math.sin(wind_direction)
-                        gamma[ii][jj] = (tref_wst - tsoil_wst) / zst_in[ii]
-                    except ValueError:
-                        um[ii][jj] = 0
-                        vm[ii][jj] = 0
-                        gamma[ii][jj] = 0
-                    jj += 1
-                    tinf += 0.5 * (tref_wst + tsoil_wst)
-                    n_tinf += 1
-                else:
-                    # Skip line
-                    continue
-            wind_direction_station_strings.append(wind_direction_station_string)
-            wind_speed_station_strings.append(wind_speed_station_string)
-            ii += 1
-        for j in range(0, 24):
-            um_average = 0
-            vm_average = 0
-            gamma_average = 0
-            for i_st in range(0, n_wt_stations):
-                um_average += um[i_st][j]
-                vm_average += vm[i_st][j]
-                gamma_average += gamma[i_st][j]
-            um_average = um_average / n_wt_stations
-            vm_average = vm_average / n_wt_stations
-            gamma_average = gamma_average / n_wt_stations
-            um_avg.append(um_average)
-            vm_avg.append(vm_average)
-            gamma_avg.append(gamma_average)
-        for j in range(0, 24):
-            if len(um_string_1) < 48:
-                um_string_1 += '{:<6.1f}'.format(um_avg[j])
-            else:
-                if len(um_string_2) < 48:
-                    um_string_2 += '{:<6.1f}'.format(um_avg[j])
-                else:
-                    um_string_3 += '{:<6.1f}'.format(um_avg[j])
-            if len(vm_string_1) < 48:
-                vm_string_1 += '{:<6.1f}'.format(vm_avg[j])
-            else:
-                if len(vm_string_2) < 48:
-                    vm_string_2 += '{:<6.1f}'.format(vm_avg[j])
-                else:
-                    vm_string_3 += '{:<6.1f}'.format(vm_avg[j])
-            if len(gamma_string_1) < 56:
-                gamma_string_1 += '{:<7.1f}'.format(gamma_avg[j])
-            else:
-                if len(gamma_string_2) < 56:
-                    gamma_string_2 += '{:<7.1f}'.format(gamma_avg[j])
-                else:
-                    gamma_string_3 += '{:<7.1f}'.format(gamma_avg[j])
-        um_string_1 += '     UM\n'
-        um_string_2 += '     UM\n'
-        um_string_3 += '     UM\n'
-        vm_string_1 += '     VM\n'
-        vm_string_2 += '     VM\n'
-        vm_string_3 += '     VM\n'
-        gamma_string_1 += '         GAMMA (K/km)\n'
-        gamma_string_2 += '         GAMMA (K/km)\n'
-        gamma_string_3 += '         GAMMA (K/km)\n'
-        tinf = tinf / n_tinf
-        str_tinf = '{:<4.1f}'.format(tinf)
-        str_tinf += '       TINF\n'
-        n_stations = n_wt_stations
-        for n_station in range(0, n_stations):
-            stations_id.append('ST' + '{:02d}'.format(n_station + 1))
-            if (wind_speed_station_strings[n_station]
-                and wind_direction_station_strings[n_station]
-                    == ' -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1'):
-                print('No valid weather data available for the specified time interval in ' +
-                      station_data_files_in[n_station])
-                stations_id.pop(-1)
-                wind_speed_station_strings.pop(n_station)
-                wind_direction_station_strings.pop(n_station)
-                n_stations -= 1
-        diagno_presfc = open(os.path.join(data_folder_in, 'presfc.dat'), 'w', encoding='utf-8',
-                             errors='surrogateescape',)
-        diagno_presfc.write(str(n_stations) + '        NSTA\n')
-        diagno_presfc.write('0        NSTRHR\n')
-        diagno_presfc.write('23       NENDHR\n')
-        diagno_presfc.write('0.5      TDIF\n')
-        diagno_presfc.write(year_start[2:4] + '       KYEAR\n')
-        diagno_presfc.write(month_start + '       KMONTH\n')
-        diagno_presfc.write(day_start + '       KDAY\n')
-        for n_station in range(0, n_stations):
-            diagno_presfc.write(stations_id[n_station] + '  ' + '{0:7.1f}'.format(eastings_in[n_station]) +
-                                '{0:7.1f}'.format(northings_in[n_station]) + '\n')
-        for n_station in range(0, n_stations):
-            station_id = '  ST' + '{:02d}'.format(n_station + 1)
-            diagno_presfc.write('{:2}'.format(year_start[2:4]) + '{:>2}'.format(month_start) +
-                                '{:>2}'.format(day_start) + station_id + '  WD' + '  DEG  ' +
-                                wind_direction_station_strings[n_station] + '\n')
-            diagno_presfc.write('{:2}'.format(year_start[2:4]) + '{:>2}'.format(month_start) + '{:>2}'.format(day_start)
-                                + station_id + '  WS' + '  MPS  ' + wind_speed_station_strings[n_station] + '\n')
+        with open(os.path.join(data_folder_in, 'presfc.dat'), 'w', encoding='utf-8', errors='surrogateescape') as \
+                diagno_presfc:
+            diagno_presfc.write(str(n_valid_stations) + '        NSTA\n')
+            diagno_presfc.write('0        NSTRHR\n')
+            diagno_presfc.write('23       NENDHR\n')
+            diagno_presfc.write('0.5      TDIF\n')
+            diagno_presfc.write(year_start[2:4] + '       KYEAR\n')
+            diagno_presfc.write(month_start + '       KMONTH\n')
+            diagno_presfc.write(day_start + '       KDAY\n')
+            for n_station, station in enumerate(stations):
+                diagno_presfc.write('ST' + '{:02d}'.format(n_station + 1) + '  ' +
+                                    '{0:7.1f}'.format(station['easting']) + '{0:7.1f}'.format(station['northing']) +
+                                    '\n')
+            for n_station, station in enumerate(stations):
+                station_id = '  ST' + '{:02d}'.format(n_station + 1)
+                direction_string, speed_string = presfc_values(station['direction'], station['speed'])
+                date_record = '{:2}'.format(year_start[2:4]) + '{:>2}'.format(month_start) + '{:>2}'.format(day_start)
+                diagno_presfc.write(date_record + station_id + '  WD' + '  DEG  ' + direction_string + '\n')
+                diagno_presfc.write(date_record + station_id + '  WS' + '  MPS  ' + speed_string + '\n')
         try:
-            diagno_records = []
-            diagno = open(os.path.join(data_folder_in, 'diagno.inp'), 'r', encoding='utf-8', errors='surrogateescape',)
-            for line_diagno in diagno:
-                diagno_records.append(line_diagno)
-            diagno_records[12] = '    ' + str(n_stations) + '         NWIND\n'
-            diagno_records[6] = '0. 1. 2. 5. 10. 20. 50. 100. 250. 500.  CELLZB\n'
-            diagno_records[42] = gamma_string_1
-            diagno_records[43] = gamma_string_2
-            diagno_records[44] = gamma_string_3
-            diagno_records[47] = str_tinf
-            diagno_records[51] = um_string_1
-            diagno_records[52] = um_string_2
-            diagno_records[53] = um_string_3
-            diagno_records[54] = vm_string_1
-            diagno_records[55] = vm_string_2
-            diagno_records[56] = vm_string_3
-            with open(os.path.join(data_folder_in, 'diagno.inp'), 'w', encoding='utf-8', errors='surrogateescape',) as \
-                    diagno:
-                diagno.writelines(diagno_records)
-        except BaseException:
-            print('Unable to process diagno.inp')
+            update_diagno_input(os.path.join(data_folder_in, 'diagno.inp'), n_valid_stations, 0,
+                                diagno_zswind(sum(zwind_in) / len(zwind_in)), gamma_values, tinf, um_values,
+                                vm_values)
+        except (OSError, ValueError) as error:
+            print('Unable to process diagno.inp: ' + repr(error))
+            write_weather_log('Unable to process diagno.inp for day ' + str(time_in) + ': ' + repr(error))
+            return [], [], []
         return tref_vector, tsoil_vector, press_vector
 
     def save_surface_data(tref_surf, tsoil_surf, press_surf, data_folder_surf):
@@ -1393,10 +1423,12 @@ def automatic_weather(analysis_start_in):
         os.mkdir(data_folder)
     except FileExistsError:
         print('Folder ' + data_folder + ' already exists')
+    # diagno.inp of the working folder is only a template (title and barriers): weather.py and run_models.py write
+    # all the other entries. Without it, the default title is used
     try:
         copy('diagno.inp', os.path.join(data_folder, 'diagno.inp'))
     except FileNotFoundError:
-        print('File diagno.inp not found')
+        print('File diagno.inp not found, using the default template')
     if mode == 'forecast' and not wrf_on:
         if analysis_start_in == time_start:
             print('Retrieving GFS data for day ' + str(analysis_start_in)[0:10])
@@ -1418,33 +1450,70 @@ def automatic_weather(analysis_start_in):
         northings = []
         station_data_files = []
         zst = []
+        zwind = []
         while i <= n_weather_stations:
-            station_lat = float(records[i].split(',')[0])
-            station_lon = float(records[i].split(',')[1])
-            out_utm = utm.from_latlon(station_lat, station_lon)
+            station_fields = [field.strip() for field in records[i].split(',')]
+            i += 1
+            station_data_file = station_fields[3]
+            if not os.path.isfile(os.path.join(root, 'weather_stations', station_data_file)):
+                print('Weather station file ' + station_data_file + ' not found')
+                continue
+            out_utm = utm.from_latlon(float(station_fields[0]), float(station_fields[1]))
             eastings.append(out_utm[0] / 1000)
             northings.append(out_utm[1] / 1000)
-            zst.append(float(records[i].split(',')[2]))
-            station_data_file = records[i].split(',')[3]
-            try:
-                test = open(os.path.join(root, 'weather_stations', station_data_file), 'r')
-                test.close()
-                station_data_files.append(os.path.join(root, 'weather_stations', station_data_file))
-                i += 1
-            except FileNotFoundError:
-                i += 1
-                continue
-        tref, tsoil, press = extract_station_data(station_data_files, eastings, northings, zst, data_folder,
+            zst.append(float(station_fields[2]))
+            # Optional fifth field: height of the anemometer above the ground. If missing, it is the same as the height
+            # of the temperature sensor
+            if len(station_fields) > 4 and station_fields[4] != '':
+                zwind.append(float(station_fields[4]))
+            else:
+                zwind.append(float(station_fields[2]))
+            station_data_files.append(os.path.join(root, 'weather_stations', station_data_file))
+        tref, tsoil, press = extract_station_data(station_data_files, eastings, northings, zst, zwind, data_folder,
                                                   analysis_start_in)
-    if tref is None or tsoil is None or press is None:
+    if not tref or not tsoil or not press:
+        # Not sys.exit(): this runs in a thread of the pool and would stop the processing of all the days. The day
+        # is processed again later, as surface_data.txt is not written
         print('Unable to save surface data because some data is missing')
-        sys.exit()
+        write_weather_log('Unable to save surface data for day ' + str(analysis_start_in) +
+                          ' because some data is missing')
+        return
     save_surface_data(tref, tsoil, press, data_folder)
     if not os.path.exists(os.path.join(data_folder, 'upper.dat')):
         with open(os.path.join(data_folder, 'upper.dat'), 'w', encoding='utf-8') as fake_upper:  # To not let DIAGNO
             # crash when using just presfc
             fake_upper.write('Fake upper.dat file')
         fake_upper.close()
+
+
+def process_day(day_to_process):
+    """Process the weather data of a day. Any error is logged and not raised: an exception (or sys.exit()) in a
+    thread of the pool would stop the processing of all the other days"""
+    try:
+        automatic_weather(day_to_process)
+    except BaseException as error:
+        print('Unable to process weather data for day ' + str(day_to_process) + ': ' + repr(error))
+        write_weather_log('Unable to process weather data for day ' + str(day_to_process) + ': ' + repr(error))
+
+
+def day_completed(day_to_check, n_expected_files):
+    """True if the weather data of the day have been processed, i.e. its folder contains the expected files and
+    surface_data.txt contains the data"""
+    folder_to_check = os.path.join(simulations, datetime.datetime.strftime(day_to_check, '%Y%m%d'))
+    try:
+        if len(os.listdir(folder_to_check)) < n_expected_files:
+            return False
+        with open(os.path.join(folder_to_check, 'surface_data.txt'), 'r', encoding='utf-8') as surface_file:
+            return len(surface_file.readlines()) > 1
+    except OSError:
+        return False
+
+
+def process_days(days_to_process):
+    """Process the days in groups of max_number_processes simultaneous threads"""
+    for start in range(0, len(days_to_process), max_number_processes):
+        pool = ThreadingPool(max_number_processes)
+        pool.map(process_day, days_to_process[start:start + max_number_processes])
 
 
 root = os.getcwd()
@@ -1474,8 +1543,6 @@ simulations = os.path.join(root, 'simulations')
     sampled_days,
 ) = read_arguments()
 
-
-n_stations = 1  # To generalize to allow more weather data point when using NWP data
 
 if not disgas_on and not twodee_on:
     print('Both DISGAS and TWODEE are turned off')
@@ -1522,89 +1589,37 @@ for i in range(nsamples):
 days_list_file.close()
 if mode == 'forecast' and continuous_simulation:
     for sampled_day in sorted(sampled_period_days):
-        automatic_weather(sampled_day)
+        process_day(sampled_day)
 else:
-    n_elaborated_days = 0
-    pools = []
-    n_pool = 0
-    while n_elaborated_days <= nsamples:
-        start = n_elaborated_days
-        end = n_elaborated_days + max_number_processes
-        if end > nsamples:
-            end = nsamples
-        n_elaborated_days = end
-        pools.append(n_pool)
-        n_pool += 1
-        if n_elaborated_days == nsamples:
-            break
-    n_elaborated_days = 0
-    n_pool = 0
-    while n_elaborated_days <= nsamples:
-        start = n_elaborated_days
-        end = n_elaborated_days + max_number_processes
-        if end > nsamples:
-            end = nsamples
-        try:
-            pools[n_pool] = ThreadingPool(max_number_processes)
-            pools[n_pool].map(automatic_weather, sampled_period_days[start:end])
-        except BaseException:
-            print('Unable to process weather data')
-            sys.exit()
-        n_elaborated_days = end
-        n_pool += 1
-        if n_elaborated_days == nsamples:
-            break
-
+    process_days(sampled_period_days)
+    if (mode == 'reanalysis' or mode == 'inversion') and weather_station_on and not era5_on:
+        n_expected_weather_files = 4
+    else:
+        n_expected_weather_files = 5
     attempt = 1
-    while attempt < 10:
-        days_to_reelaborate = []
-        simulation_folders = os.listdir(simulations)
-        if (mode == 'reanalysis' or mode == 'inversion') and weather_station_on and not era5_on:
-            n_expected_weather_files = 4
-        else:
-            n_expected_weather_files = 5
-        for folder in simulation_folders:
-            if len(os.listdir(os.path.join(simulations, folder))) < n_expected_weather_files:
-                days_to_reelaborate.append(datetime.datetime.strptime(folder, '%Y%m%d'))
+    while True:
+        # The days are checked from the list of the sampled days and not from the folders in simulations, so that also
+        # the days whose folder has not been created are processed again
+        days_to_reelaborate = [sampled_day for sampled_day in sampled_period_days
+                               if not day_completed(sampled_day, n_expected_weather_files)]
         if len(days_to_reelaborate) == 0:
-            with open('log_weather.txt', 'a', encoding='utf-8', errors='surrogateescape') as log_file:
-                log_file.write(datetime.datetime.strftime(datetime.datetime.utcnow(), '%Y-%m-%d-%H:%M:%S') +
-                               ' There are no days to re-elaborate\n')
+            write_weather_log('There are no days to re-elaborate')
             break
-        else:
-            with open('log_weather.txt', 'a', encoding='utf-8', errors='surrogateescape') as log_file:
-                log_file.write(datetime.datetime.strftime(datetime.datetime.utcnow(), '%Y-%m-%d-%H:%M:%S') +
-                               ' Re-elaboratoring the following days\n')
-                for day_to_reelaborate in days_to_reelaborate:
+        if attempt >= 10:
+            write_weather_log('Unable to complete the weather data processing of the following days after ' +
+                              str(attempt) + ' attempts')
+            for day_to_reelaborate in days_to_reelaborate:
+                with open('log_weather.txt', 'a', encoding='utf-8', errors='surrogateescape') as log_file:
                     log_file.write(datetime.datetime.strftime(day_to_reelaborate, '%Y-%m-%d %H:%M:%S') + '\n')
-            n_elaborated_days = 0
-            pools = []
-            n_pool = 0
-            while n_elaborated_days <= len(days_to_reelaborate):
-                start = n_elaborated_days
-                end = n_elaborated_days + max_number_processes
-                if end > len(days_to_reelaborate):
-                    end = len(days_to_reelaborate)
-                n_elaborated_days = end
-                pools.append(n_pool)
-                n_pool += 1
-                if n_elaborated_days == len(days_to_reelaborate):
-                    break
-            n_elaborated_days = 0
-            n_pool = 0
-            while n_elaborated_days <= len(days_to_reelaborate):
-                start = n_elaborated_days
-                end = n_elaborated_days + max_number_processes
-                if end > len(days_to_reelaborate):
-                    end = len(days_to_reelaborate)
-                try:
-                    pools[n_pool] = ThreadingPool(max_number_processes)
-                    pools[n_pool].map(automatic_weather, days_to_reelaborate[start:end])
-                except BaseException:
-                    print('Unable to process weather data')
-                    sys.exit()
-                n_elaborated_days = end
-                n_pool += 1
-                if n_elaborated_days == len(days_to_reelaborate):
-                    break
-            attempt += 1
+            print('WARNING. Unable to complete the weather data processing of ' + str(len(days_to_reelaborate)) +
+                  ' days out of ' + str(nsamples) + '. See log_weather.txt')
+            break
+        write_weather_log('Re-elaboratoring the following days')
+        with open('log_weather.txt', 'a', encoding='utf-8', errors='surrogateescape') as log_file:
+            for day_to_reelaborate in days_to_reelaborate:
+                log_file.write(datetime.datetime.strftime(day_to_reelaborate, '%Y-%m-%d %H:%M:%S') + '\n')
+        print('Re-elaborating ' + str(len(days_to_reelaborate)) + ' days in ' + str(REELABORATION_WAIT_SECONDS *
+                                                                                   attempt) + ' s')
+        time.sleep(REELABORATION_WAIT_SECONDS * attempt)
+        process_days(days_to_reelaborate)
+        attempt += 1

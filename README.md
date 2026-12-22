@@ -1,4 +1,4 @@
-﻿# VIGIL - automatic probabilistic VolcanIc Gas dIspersion modeLling
+# VIGIL - automatic probabilistic VolcanIc Gas dIspersion modeLling
 
 > A collection of Python scripts for automating workflow of gas dispersion
 > modelling (weather data download and processing; running DISGAS and TWODEE
@@ -17,16 +17,18 @@ The weather data can be either retrieved from ECMWF ERA5 database or from time s
 	+ ERA5 Reanalysis data
 	In this mode, the script is designed to randomly sample N days from a time interval defined by the user. The number of days N is also specified by the user in input. It is possible to retrieve date from one single day by setting the end date equal to the start date and the number of samples to 1
 	+ Weather station data
-	In this mode, the script is design to extract weather data in the time interval specified by the user from selected weather data file. The script reads the number of files, file location and name from weather_stations.txt; the file data should be stored in the folder weather_stations.
+	In this mode, the script is design to extract weather data in the time interval specified by the user from selected weather data file. The script reads the number of files, file location and name from weather_stations_list.csv; the file data should be stored in the folder weather_stations.
+	weather_stations_list.csv contains the number of stations in the first line and then one line per station: LATITUDE,LONGITUDE,ELEVATION,FILE_NAME[,WIND_HEIGHT], where ELEVATION is the height of the temperature sensor above the ground (m) and the optional WIND_HEIGHT is the height of the anemometer above the ground (m; if omitted it is equal to ELEVATION)
+	+ GFS forecast data
+	In forecast mode, the script downloads the NOAA-NCEP GFS hourly forecasts (0.25 degrees) for the days specified by the user
 The following flags control the execution of weather.py:
-usage: weather.py [-h] [-M MODE] [-RT RUN_TYPE] [-CS CONTINUOUS_SIMULATION] [-S START_DATE] [-E END_DATE]
+usage: weather.py [-h] -M MODE [-RT RUN_TYPE] [-CS CONTINUOUS_SIMULATION] [-S START_DATE] [-E END_DATE]
                   [-SY SAMPLED_YEARS] [-SM SAMPLED_MONTHS] [-SD SAMPLED_DAYS] [-V VOLC] [-LAT LAT] [-LON LON]
                   [-EL ELEV] [-NS SAMPLES] [-ERA5 ERA5] [-WST STATION] [-N NPROC] [-TD TWODEE] [-DG DISGAS]
 Input data:
   -h, --help            show this help message and exit
-  -M MODE, --mode MODE  Possible options: reanalysis, forecast, inversion. If reanalysis or inversion, either ERA5 or
-                        WST options should be on. If forecast, GFS data will be downloaded and processed (default:
-                        reanalysis)
+  -M MODE, --mode MODE  Mandatory. Possible options: reanalysis, forecast, inversion. If reanalysis or inversion, either
+                        ERA5 or WST options should be on. If forecast, GFS data will be downloaded and processed
   -RT RUN_TYPE, --run_type RUN_TYPE
                         Specify if the simulation is a new one or a restart. Possible options are: new, restart
                         (default: new)
@@ -136,6 +138,12 @@ optional arguments:
 
 ```
 
+- diagno_input.py
+
+```bash
+Python module used by weather.py and run_models.py to read the diagno.inp template and to write diagno.inp in full (see the section DIAGNO input file). It must be in the same folder as weather.py and run_models.py.
+```
+
 - post_process.py
 
 ```bash
@@ -241,6 +249,40 @@ Instructions for setting the Conda environment:
 
 If required, the name of the environment can be changed by editing
 `environment.yml`.
+
+### DIAGNO input file (diagno.inp)
+
+VIGIL writes diagno.inp in full (diagno_input.py). The diagno.inp in the working folder is only a template: only its
+title and the barriers to the interpolation (NUMBAR and their coordinates) are kept, and it can be omitted (a default title
+is used). Any diagno.inp of the Example folders can be used.
+
+- weather.py sets the entries that depend on the weather data: the vertical cells (CELLZB, NZ: 0, 1, 2, 5, 10, 20, 50,
+  100, 250, 500 m above the ground), the number of stations (NWIND, NUPPER: 2 and 1 with ERA5 and GFS, number of valid
+  stations and 0 with weather station data), ZSWIND, the hourly temperature gradient GAMMA, TINF and the hourly
+  domain-mean wind UM, VM.
+  - GAMMA: with ERA5 and GFS it is the temperature gradient between 2 m and 500 m above the ground (top of the DIAGNO
+    grid) at the vent location. With weather stations it is the slope of the linear regression of the air temperature
+    against the elevation of the stations (read from topography.grd) when at least two stations with elevations
+    differing by at least 100 m are available, otherwise it is calculated from the air and soil temperatures. It is
+    limited to -10 / 10 K/km.
+  - The surface winds (10 m wind of ERA5/GFS or weather station winds) and UM, VM are brought to the centre of the first
+    DIAGNO cell (0.5 m) with a power law (exponent 0.143, as in DIAGNO), and ZSWIND is set to this height
+    (SCALE_SURFACE_WIND in weather.py). With ERA5 and GFS, the vertical profile passed to preupr also contains the 10 m
+    wind and the levels at 1, 2 and 5 m from the power law, followed by up to 15 pressure levels above the vent.
+  - All 24 hourly data of the day are required: a day with missing hours is not processed and is reported in
+    log_weather.txt.
+- run_models.py sets the domain (NX, NY, DXK, DYK, UTMXOR, UTMYOR) and calculates from it the radii of influence of the
+  stations and TERRAD (km), with L the side and D the diagonal of the domain:
+  - RMIN = max(0.1, DXK); RMAX1 = RMAX2 = RMAX3 = D rounded up, so that every cell, also on the sea, has data;
+  - ERA5 and GFS: R1 = 2 RMIN, to keep the terrain effects calculated by DIAGNO close to the ground, and R2 = 2 L, so
+    that the vertical profile of the model dominates above the first cell;
+  - weather stations: R1 = half the mean distance between nearest stations (L/5 with one station), at least 2 RMIN,
+    and R2 = 2 R1;
+  - TERRAD = 0.25 L, limited to 0.3-1 km, and at least 10 DXK.
+- All the other entries have fixed values (FIXED_PARAMETERS in diagno_input.py): TSTART 0000, TEND 2300, TINC 1,
+  NINTRP 5, NZPRNT = NZ, only the final wind field printed in diagno.prt (IPR0-IPR7), ICALC 1, IOUTD 0, HTFAC 1, NITER 100,
+  DIVLIM 1.0E-9, IOBR 1, I3DCTW 1, NSMTH 2, IEXTRP 2 (power-law extrapolation of the surface winds), CRITFN 1, IFRADJ 1,
+  IKINE 1, ALPHA 0.2. They can be changed in diagno_input.py.
 
 ### Running an example case
 

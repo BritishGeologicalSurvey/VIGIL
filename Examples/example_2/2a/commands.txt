@@ -1,6 +1,6 @@
 HOW TO RUN EXAMPLE_2a:  La Soufriére de Guadeloupe
 
-python ../../../weather.py -S 01/01/1992 -E 01/01/2025 -V 360060 -NS 100 -ERA5 True -N 10 -DG on
+python ../../../weather.py -M reanalysis -S 01/01/1992 -E 01/01/2025 -V 360060 -NS 100 -ERA5 True -N 10 -DG on
 
 python ../../../run_models.py -N 100 -RS True -NS 5 -SINT 2,5 -D UTM,1774000,642900,1775995,645390 -NX 166 -NY 133 -RER True -PDEM ecdf -TS H2O -DM disgas -OH 0,1,2,4,10,20,30
 

@@ -1,3 +1,44 @@
+22/12/2026 Fabio Dioguardi <fabio.dioguardi@uniba.it>
+Version 1.5 released
+
+22/12/2026 Fabio Dioguardi <fabio.dioguardi@uniba.it>
+Fixed post_process.py stopping with "NameError: name 'hour_start' is not defined" with Python 3.14: from Python 3.14 the default start method of the multiprocessing pools on Linux is forkserver, so the variables defined in the main block (domain, gas properties, tracking points, etc.) were not defined in the worker processes. The worker processes are now created with fork, when available
+Fixed the invalid escape sequences in the strings of post_process.py (SyntaxWarning with Python 3.12 and later) and the name of the gas specie in the warning on the persistence calculation of post_process.py
+Much faster calculation of the probabilistic outputs of post_process.py: the outputs at the exceedance probabilities (ECDF) are calculated for all the cells at once, reading each output file once, instead of reading all the output files again for each cell, which took hours or days with large domains and many days (e.g. example 3) and delayed the plots, produced at the end. The overcome times and the persistence are also calculated for all the cells at once. The results are unchanged
+Fixed the plots of the persistence: the cells with probability 1 were not coloured
+Fixed the persistence calculation of post_process.py using the paths split by "/" (it failed on Windows)
+Updated the user manual: added the studies that used VIGIL (Viveiros et al., 2023; Dioguardi et al., 2024, 2025; Massaro et al., 2024, 2025, 2026) to the introduction and the references, and added the PDF version of the manual (User_Manual.pdf)
+
+21/12/2026 Fabio Dioguardi <fabio.dioguardi@uniba.it>
+Fixed the heights of the vertical profiles of ERA5 and GFS in preupr.dat: they were written above the vent and preupr subtracted the vent elevation again, so the levels were lowered by the vent elevation and the DIAGNO cells close to the ground received the wind of much higher levels (or no data for high vents). The elevation of the upper-air station in preupr.dat is now 0
+The vertical profiles of ERA5 and GFS in preupr.dat now contain the 10 m wind and the levels at 1, 2 and 5 m from the power law (exponent 0.143, as in DIAGNO), followed by up to 15 pressure levels above the vent, so that all DIAGNO cells above the first one have upper-air data (before, the cells below the first pressure level had none, and DIAGNO stopped if the domain contained sea). The pressure levels are matched by level name and the same number of levels is written for all hours
+GAMMA from ERA5 and GFS is now the temperature gradient between 2 m and 500 m above the ground (top of the DIAGNO grid) at the vent location, instead of the gradient between the 2 m and the surface/soil temperatures, which was almost always at the limits of -10 and 10 K/km
+GAMMA from weather stations is now the slope of the linear regression of the air temperature against the elevation of the stations (from topography.grd) when at least two stations with elevations differing by at least 100 m are available; otherwise it is calculated from the air and soil temperatures as before
+The surface winds (ERA5/GFS 10 m wind and weather station winds) and the domain-mean wind UM, VM are brought to the centre of the first DIAGNO cell (0.5 m) with the power law, and ZSWIND in diagno.inp is set to this height, so that the vertical extrapolation of DIAGNO is consistent (the option can be switched off with SCALE_SURFACE_WIND in weather.py)
+weather_stations_list.csv accepts an optional fifth field with the height of the anemometer above the ground (if omitted, it is the same as the height of the temperature sensor)
+NUPPER in diagno.inp is now set by weather.py (1 with ERA5 and GFS, 0 with weather stations); before it had to be set manually in the template
+weather.py checks that the weather data of all 24 hours of the day are available: a day with missing hours is not processed and is reported in log_weather.txt, instead of writing hourly values shifted in time in diagno.inp
+Weather station data: the hourly values are assigned by the hour of the record; missing values (empty or NaN) are written as missing in presfc.dat and excluded from UM, VM, GAMMA and TINF, instead of stopping the processing; the stations without valid wind data are discarded correctly; surface_data.txt contains the 24 hourly values averaged over the stations, instead of the values of all stations one after the other; the wind speed is converted from km/h to m/s with the exact factor 1/3.6
+Fixed TINF from ERA5 and GFS, now averaged over the 24 hours of the surface data
+Removed the unused processing of an old presfc.dat when writing presfc.dat with ERA5 and GFS data
+diagno.inp is now written in full by VIGIL (new module diagno_input.py, used by weather.py and run_models.py): the diagno.inp provided by the user is only a template, from which only the title and the barriers to the interpolation are kept, and it can be omitted. weather.py sets the entries that depend on the weather data, run_models.py the domain and the radii of influence of the stations (RMIN, RMAX1, RMAX2, RMAX3, R1, R2) and TERRAD, calculated from the size of the domain and the type of weather data (ERA5/GFS or weather stations, with their distance); all the other entries have fixed values (TSTART 0000, TEND 2300, TINC 1, NZPRNT = NZ, only the final wind field printed in diagno.prt, IEXTRP 2, I3DCTW, IKINE, IFRADJ, IOBR 1, etc.)
+Updated diagno.inp of all examples with the values that VIGIL now writes for their domain and weather data (they are only templates)
+
+18/12/2026 Fabio Dioguardi <fabio.dioguardi@uniba.it>
+Fixed the ERA5 download: the area of the request was passed as a nested list, so the CDS rejected the requests and no ERA5 data was downloaded
+The mode (-M --mode) of weather.py is now mandatory and has no default value. Added -M reanalysis to the weather.py commands of example 2b and, in the user manual, of examples 2a and 2b; updated the description of -M in the README and in the user manual
+Fixed weather.py leaving many days without weather data: an error in the processing of one day (e.g. a failed ERA5 download) stopped the whole program, so the following days and the re-elaboration of the failed days were not processed. Errors are now logged in log_weather.txt and the other days are processed
+ERA5 downloads: at most 4 requests are sent to the CDS at the same time, below the limit of 10 simultaneous requests per user of the CDS (the requests above the limit are queued, not refused), so that the account can be used at the same time for other downloads; each failed download (e.g. for a network error or a timeout while the request is queued) is attempted up to 5 times, the reason of the failure is written in log_weather.txt, the data are downloaded to a temporary file so that an interrupted download is not taken as complete, and the files already downloaded are not downloaded again
+The days to re-elaborate are now all the sampled days without processed weather data (surface_data.txt), also those whose folder was not created, with a pause between attempts; the days still missing after the last attempt are listed in log_weather.txt
+
+17/12/2026 Fabio Dioguardi <fabio.dioguardi@uniba.it>
+Fixed the domain-mean wind components UM and VM in diagno.inp calculated from weather station data: the wind direction is now treated as the direction the wind blows from, in degrees clockwise from North
+Fixed the units of the vertical temperature gradient GAMMA in diagno.inp (from K/m to K/km, as required by DIAGNO) for weather station, ERA5 and GFS data, and limited it to the range -10 to 10 K/km
+Fixed run_models.py looking for weather_stations_list.txt instead of weather_stations_list.csv, which caused preupr to run with weather station data
+Fixed weather_stations_list.csv in example 2b pointing to station_1.txt instead of station_1.csv
+Updated the user manual: wind direction convention and calculation of UM, VM and GAMMA for weather station data, description of the results of example 2b, csv file names and corrected commands of example 2
+Fixed the retrieval of the volcano latitude, longitude and elevation from the volcano ID: they are now read from the file of the "All ESP data" button of the BGS Eruption Source Parameter database (https://webapps.bgs.ac.uk/esp/), whose address is taken from the web page so that the latest version is used. The Smithsonian Institution database is used only for the values not available there. Only the values not provided with -LAT, -LON and -EL are retrieved, and the program stops with an error message if the volcano ID or any of the values cannot be found
+
 08/08/2025 Fabio Dioguardi <fabio.dioguardi@uniba.it>
 VIGIL adapted to the new CDS Copernicus and NCEP GFS standards
 

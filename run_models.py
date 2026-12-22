@@ -1,6 +1,8 @@
 from random import sample
 import os
 import shutil
+from diagno_input import (read_diagno_input, write_diagno_input, read_presfc_stations, domain_parameters,
+                          FIXED_PARAMETERS)
 import subprocess
 import argparse
 import numpy as np
@@ -373,8 +375,8 @@ def read_arguments():
             output_heights_in.append(2.0) # 2 m level is necessary as reference level for Ri calculation in the
             # automatic scenario mode
         if 10.0 > max(output_heights_in):
-            output_heights_in.append(10.0)  # 10.0 is the reference level for wind measurements in diagno.inp. This
-            # can be generalized, at the moment ZSWIND in diagno.inp is not changed in VIGIL
+            output_heights_in.append(10.0)  # 10.0 is the reference level of the ERA5 and GFS surface wind. Note
+            # that weather.py sets ZSWIND in diagno.inp to the height of the surface winds passed to DIAGNO
     except ValueError:
         print('ERROR. Please provide a valid entry for the variable -OH --output_heights')
         sys.exit()
@@ -980,64 +982,24 @@ def pre_process(run_mode):
             if (inversion and iteration == 1) or not inversion:  # Set diagno file only once, no need to repeat across
                 # iterations
                 # Set diagno.inp file
-                diagno_input_records = []
+                # diagno.inp is written in full (see diagno_input.py): the domain and the radii of influence of the
+                # stations are set here, the weather entries were set by weather.py, the others have fixed values
                 diagno_input = os.path.join(met_data, 'diagno.inp')
-                with open(diagno_input, 'r', encoding='utf-8', errors='surrogateescape') as diagno_or_input:
-                    for line in diagno_or_input:
-                        diagno_input_records.append(line)
-                new_record_string = ''
-                old_record = ''
-                heights = []
-                nintrp_record = ''
-                fextrp_record = ''
-                for record in diagno_input_records:
-                    if 'CELLZB' in record:
-                        old_record = record
-                        new_record_string = ''
-                        str_heights = record.split('CELLZB(1:NZ+1)')[0].split(' ')
-                        for height in str_heights:
-                            try:
-                                heights.append(float(height))
-                            except ValueError:
-                                continue
-                        if 10. not in heights:
-                            heights.append(10.)
-                        heights = sorted(heights)
-                        for height in heights:
-                            new_record_string += str(height) + ' '
-                            nintrp_record += '5' + ' '
-                            fextrp_record += '2.0' + ' '
-                        fextrp_record = fextrp_record[:-4]
-                        new_record_string += ' CELLZB(1:NZ+1) (m) ' + '\n'
-                        nintrp_record += ' NINTRP\n'
-                        fextrp_record += ' FEXTRP\n'
-                if new_record_string != '':
-                    diagno_input_records = [new_record_string if item == old_record else item for item in
-                                            diagno_input_records]
-                with open(diagno_input, 'w', encoding='utf-8', errors='surrogateescape') as diagno_input_file:
-                    for record in diagno_input_records:
-                        if 'NX' in record:
-                            diagno_input_file.write(str(nx) + '          NX\n')
-                        elif 'NY' in record:
-                            diagno_input_file.write(str(ny) + '          NY\n')
-                        elif 'NZ' in record and ('CELLZB' not in record and 'NZPRNT' not in record):
-                            diagno_input_file.write(str(len(heights) - 1) + '          NZ\n')
-                        elif 'DXK' in record:
-                            diagno_input_file.write('{0:7.3f}'.format(dx / 1000) + '          DXK (km)\n')
-                        elif 'DYK' in record:
-                            diagno_input_file.write('{0:7.3f}'.format(dy / 1000) + '          DYK (km)\n')
-                        elif 'UTMXOR' in record:
-                            diagno_input_file.write('{0:7.3f}'.format(bottom_left_easting / 1000) + '      '
-                                                                                                    'UTMXOR (km)\n')
-                        elif 'UTMYOR' in record:
-                            diagno_input_file.write('{0:7.3f}'.format(bottom_left_northing / 1000) + '      '
-                                                                                                     'UTMYOR  (km)\n')
-                        elif 'NINTRP' in record:
-                            diagno_input_file.write(nintrp_record)
-                        elif 'FEXTRP' in record:
-                            diagno_input_file.write(fextrp_record)
-                        else:
-                            diagno_input_file.write(record)
+                diagno_parameters = read_diagno_input(diagno_input)
+                diagno_parameters.update(FIXED_PARAMETERS)
+                heights = sorted(set(diagno_parameters['CELLZB']) | {10.0})  # 10 m is needed for the outputs
+                diagno_parameters.update({'NX': nx, 'NY': ny, 'DXK': dx / 1000, 'DYK': dy / 1000,
+                                          'UTMXOR': bottom_left_easting / 1000, 'UTMYOR': bottom_left_northing / 1000,
+                                          'CELLZB': heights})
+                station_coordinates = []
+                if diagno_parameters['NUPPER'] == 0:
+                    try:
+                        station_coordinates = read_presfc_stations(os.path.join(met_data, 'presfc.dat'))
+                    except (OSError, ValueError, IndexError):
+                        print('Unable to read the weather stations from presfc.dat of day ' + str(day))
+                diagno_parameters.update(domain_parameters(nx, ny, dx / 1000, dy / 1000, diagno_parameters['NUPPER'],
+                                                           station_coordinates))
+                write_diagno_input(diagno_input, diagno_parameters)
             # Set DISGAS folder
             if disgas_on:
                 disgas_daily = os.path.join(run, 'disgas')
@@ -1351,7 +1313,7 @@ def run_diagno(max_np):
                 p.wait()
                 ps.append(p)
                 if shutil.which('preupr') is not None and \
-                        (not os.path.exists(os.path.join(root, 'weather_stations_list.txt'))):
+                        (not os.path.exists(os.path.join(root, 'weather_stations_list.csv'))):
                     if job_scheduler == 'slurm':
                         try:
                             p = subprocess.Popen(['srun', '-n', '1', '--partition=' + partition, 'preupr', '&'])

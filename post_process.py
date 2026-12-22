@@ -9,9 +9,8 @@ import os
 from pathos.multiprocessing import ThreadingPool
 from io import StringIO
 import argparse
-from multiprocessing import Pool, cpu_count
+from multiprocessing import Pool, cpu_count, get_all_start_methods, set_start_method
 import datetime
-import linecache
 
 
 def read_arguments():
@@ -516,7 +515,7 @@ def gas_properties():
             except ValueError:
                 break
         if len(exp_times) == 0:
-            print('WARNING. Persistence calculation not possible for specie ' + specie)
+            print('WARNING. Persistence calculation not possible for specie ' + specie_in)
             persistence_sp = False
         else:
             persistence_sp = True
@@ -691,19 +690,15 @@ def elaborate_day(run_input):
     def prepare_persistence_calculation():
         def prepare_files(index):
             def calculate_overcome_time(output_files_to_elaborate):
-                for j_overcome in range(ny):
-                    for i_overcome in range(nx):
-                        for file_input in output_files_to_elaborate:
-                            try:
-                                row = linecache.getline(file_input, j_overcome + 6)
-                                if float(row.split(' ')[i_overcome]) > concentration_threshold_input:
-                                    overcome_matrix_out[j_overcome][i_overcome] += simulation_time / n_time_steps / 3600
-                                else:
-                                    overcome_matrix_out[j_overcome][i_overcome] += 0
-                            except IndexError:
-                                print('File ' + file_input + ' not found')
-                                overcome_matrix_out[j_overcome][i_overcome] += 0
-                linecache.clearcache()
+                # Time (hours) in which the concentration exceeds the threshold, cell by cell
+                for file_input in output_files_to_elaborate:
+                    try:
+                        c_overcome = np.loadtxt(file_input, skiprows=5)
+                    except (OSError, ValueError):
+                        print('File ' + file_input + ' not found')
+                        continue
+                    overcome_matrix_out[c_overcome > concentration_threshold_input] += \
+                        simulation_time / n_time_steps / 3600
 
             specie_input = index[0]
             concentration_threshold_input = index[1]
@@ -1073,19 +1068,16 @@ def calculate_persistence():
         c_thresh = float(c_thresh.split('C_')[1])
         pers_level = pers_output_file.split('persistence_')[1]
         pers_level = pers_level.split('.grd')[0]
-        specie = pers_output_file.split('/')[-3]
+        specie = pers_output_file.split(os.sep)[-3]
         for day_ov in overcome_matrices_all_days:
-            persistence_parameters_all = overcome_matrices_all_days[day][0]
+            persistence_parameters_all = overcome_matrices_all_days[day_ov][0]
             for i_par in range(len(persistence_parameters_all)):
                 persistence_parameters = persistence_parameters_all[i_par]
                 if specie == persistence_parameters[0] and c_thresh == persistence_parameters[1] and \
                         exp_time == persistence_parameters[2] and pers_level == persistence_parameters[3]:
                     overcome_time_data_all = overcome_matrices_all_days[day_ov][1]
-                    overcome_time_data = overcome_time_data_all[i_par]
-                    for j_p in range(ny):
-                        for i_p in range(nx):
-                            if float(overcome_time_data[j_p][i_p]) >= exp_time:
-                                persistence_matrices[pers_output_file][j_p][i_p] += weight_simulation
+                    overcome_time_data = np.asarray(overcome_time_data_all[i_par], dtype=float)
+                    persistence_matrices[pers_output_file][overcome_time_data >= exp_time] += weight_simulation
 
 
 def probabilistic_tracking_points():
@@ -1120,8 +1112,8 @@ def probabilistic_tracking_points():
                 plt.title(specie_name + ' concentration [ppm]')
                 plt.xlabel('C [ppm]')
             else:
-                plt.title(specie_name + ' concentration [kg m$\mathregular{^{-3}}$]')
-                plt.xlabel('C [kg m$\mathregular{^{-3}}$]')
+                plt.title(specie_name + r' concentration [kg m$\mathregular{^{-3}}$]')
+                plt.xlabel(r'C [kg m$\mathregular{^{-3}}$]')
             plt.xlim(min_con_tp_in, max_con_tp_in)
             plt.ylabel('Exceedance probability')
             image_buffer = StringIO()
@@ -1296,24 +1288,13 @@ def prepare_quantile_calculation(exc_prob):
     return all_output_files_exc_prob, all_ecdf_output_files_exc_prob
 
 
-def read_output_files_for_ecdf(ji):
-    def read_file(file_input):
-        try:
-            row = linecache.getline(file_input, j_ecdf + 6)
-            c_read = (float(row.split(' ')[i_ecdf]))
-            linecache.clearcache()
-            return c_read
-        except IndexError:
-            print('File ' + file_input + ' not found')
-            return 0.0, ''
-
-    j_ecdf = ji[0]
-    i_ecdf = ji[1]
-    c_list_ecdf = []
-    for file_to_read in files_to_process:
-        c_list_ecdf.append(read_file(file_to_read))
-    output_quantile_ecdf = np.quantile(c_list_ecdf, q=1 - probability)
-    return j_ecdf, i_ecdf, output_quantile_ecdf
+def read_output_file_for_ecdf(file_input):
+    # Read a processed output file as a (ny, nx) array
+    try:
+        return np.loadtxt(file_input, skiprows=5)
+    except (OSError, ValueError):
+        print('File ' + file_input + ' not found')
+        return np.zeros((ny, nx))
 
 
 def write_probabilistic_file(file_input, output_to_write):
@@ -1423,7 +1404,8 @@ def save_plots(min_con_in, max_con_in):
             if 'persistence' in input_file:
                 n_levels = 100
                 dp = 1. / n_levels
-                prob_levels = np.arange(0.00000000001, 1, dp)
+                # The last level is 1, so that the cells with probability 1 are coloured as well
+                prob_levels = np.append(np.arange(0.00000000001, 1, dp), 1.)
                 if output_format == 'grd':
                     prob = np.loadtxt(input_file, skiprows=5)
         fig, ax = plt.subplots(figsize=(6, 5), dpi=plot_resolution)
@@ -1473,7 +1455,7 @@ def save_plots(min_con_in, max_con_in):
                 ax.set_title(specie_name + ' persistence C > ' + c_threshold + ' ppm for t = ' + exposure_time
                              + ' hours')
             else:
-                ax.set_title(specie_name + ' persistence C > ' + c_threshold + ' kg m$\mathregular{^{-3}}$ for t = '
+                ax.set_title(specie_name + ' persistence C > ' + c_threshold + r' kg m$\mathregular{^{-3}}$ for t = '
                              + exposure_time + ' hours')
         else:
             cbar = fig.colorbar(field, cax=cax_c, orientation='vertical', format='%.1e')
@@ -1482,8 +1464,8 @@ def save_plots(min_con_in, max_con_in):
                 cbar.set_label('C [ppm]')
                 ax.set_title(specie_name + ' concentration [ppm]')
             else:
-                cbar.set_label('C [kg m$\mathregular{^{-3}}$]')
-                ax.set_title(specie_name + ' concentration [kg m$\mathregular{^{-3}}$]')
+                cbar.set_label(r'C [kg m$\mathregular{^{-3}}$]')
+                ax.set_title(specie_name + r' concentration [kg m$\mathregular{^{-3}}$]')
         ax.set_aspect('equal')
         ax.set_xlim(x0, xf)
         ax.set_ylim(y0, yf)
@@ -1540,7 +1522,7 @@ def save_plots(min_con_in, max_con_in):
             for file in files_list_path:
                 file_specie = file.split(model_processed_output_folder_daily)
                 file_specie = file_specie[1].split(files_list[i])
-                file_specie = re.sub('\W+', '', file_specie[0])
+                file_specie = re.sub(r'\W+', '', file_specie[0])
                 file_name_splitted = files_list[i].split('_')
                 file_level = file_name_splitted[1]
                 file_time_step = file_name_splitted[2].split('.')[0]
@@ -1762,6 +1744,11 @@ root = os.getcwd()
 ) = folder_structure()
 
 if __name__ == '__main__':
+    # The worker processes of the pools use the variables defined in this block (domain, gas properties, tracking
+    # points, etc.), so they must be created with fork. From Python 3.14 the default start method on Linux is
+    # forkserver, with which these variables are not defined in the workers (NameError)
+    if 'fork' in get_all_start_methods():
+        set_start_method('fork')
     days, days_to_plot = extract_days()
     if max_number_processes > cpu_count():
         print('WARNING. Number of requested simulataneous processes larger than the available ' + str(cpu_count())
@@ -1852,29 +1839,13 @@ if __name__ == '__main__':
     if tracking_points:
         probabilistic_tracking_points()
     if calculate_ecdf:
-        jis = [(j, i) for j in range(ny) for i in range(nx)]
         for probability in exceedance_probabilities:
             all_output_files, all_ecdf_output_files = prepare_quantile_calculation(probability)
             for ii in range(0, len(all_ecdf_output_files)):
-                output_quantile = np.zeros((ny, nx))
-                files_to_process = all_output_files[ii]
-                n_completed_processes = 0
-                while n_completed_processes <= len(jis):
-                    start = n_completed_processes
-                    end = n_completed_processes + max_number_processes
-                    if end > len(jis):
-                        end = len(jis)
-                    pool_ecdf = Pool(end - start)
-                    output_quantile_return = pool_ecdf.map(read_output_files_for_ecdf, jis[start:end])
-                    pool_ecdf.close()
-                    pool_ecdf.join()
-                    for i_output in range(len(output_quantile_return)):
-                        jj_ecdf = output_quantile_return[i_output][0]
-                        ii_ecdf = output_quantile_return[i_output][1]
-                        output_quantile[jj_ecdf, ii_ecdf] = output_quantile_return[i_output][2]
-                    n_completed_processes = end
-                    if n_completed_processes == len(jis):
-                        break
+                # Read the outputs of all days once and calculate the quantile of all cells at once
+                c_all_days = np.array([read_output_file_for_ecdf(file_to_read) for file_to_read in
+                                       all_output_files[ii]])
+                output_quantile = np.quantile(c_all_days, q=1 - probability, axis=0)
                 try:
                     os.remove(all_ecdf_output_files[ii])
                 except FileNotFoundError:
